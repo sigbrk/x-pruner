@@ -37,5 +37,12 @@ test('all-posts scope removes date and thread filters, but keeps owner, ID and r
   const posts=[post('11111',boundary),post('22222',null,{archive:false,live:true}),post('33333',old,{owner:'bob'}),{...post('44444'),id:null},r];
   assert.deepEqual(row(posts,all),['eligible','eligible','keep','review','keep']);
   assert.deepEqual(row(posts,{...all,reposts:'all'}),['eligible','eligible','keep','review','eligible']);
-  assert.throws(()=>row(posts,{...all,allPosts:false}));
+  assert.deepEqual(row(posts,{...all,allPosts:false}),['keep','review','keep','review','keep']);
+});
+
+test('blank cutoff includes undated and recent posts while protecting excluded conversations',()=>{
+  const posts=[post('11111'),post('22222',boundary,{parent:'11111'}),post('33333',null),post('44444',Date.now())];
+  assert.equal(P.cutoff(''),null);
+  assert.deepEqual(row(posts,{...cfg,before:'',exclusions:'11111'}),['keep','keep','eligible','eligible']);
+  for(const value of ['2026-02-30','2026-',' ',null])assert.throws(()=>P.cutoff(value));
 });

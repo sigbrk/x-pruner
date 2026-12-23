@@ -33,7 +33,10 @@ function sameStatusPage(value,postId){
   const u=xURL(value);return !!u&&/^\/(?:[a-z0-9_]{1,15}|i\/web)\/status\/\d{5,25}\/?$/i.test(u.pathname)&&statusId(u.href)===postId;
 }
 function exclusionIds(text){const lines=String(text||'').split(/\r?\n/).map(l=>l.trim()).filter(l=>l&&!l.startsWith('#'));const a=lines.map(statusId);if(a.some(x=>!x))throw Error('Invalid exclusion: use exact post URLs or IDs, one per line.');return [...new Set(a)];}
-function cutoff(date){if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))throw Error('Enter a cutoff date.');const t=Date.parse(date+'T00:00:00Z');if(!Number.isFinite(t)||new Date(t).toISOString().slice(0,10)!==date)throw Error('Invalid date.');return t;}
+function cutoff(date){
+  if(date==='')return null;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))throw Error('Invalid cutoff date.');
+  const t=Date.parse(date+'T00:00:00Z');if(!Number.isFinite(t)||new Date(t).toISOString().slice(0,10)!==date)throw Error('Invalid date.');return t;}
 function archiveJSON(text){const s=String(text).replace(/^\uFEFF/,'').trim();const p=s.indexOf('=');const raw=s.startsWith('[')?s:(p>=0?s.slice(p+1).trim():s);const data=JSON.parse(raw.replace(/;\s*$/,''));if(!Array.isArray(data))throw Error('Expected an X archive array.');return data;}
 function exactId(v){return id(v);}
 function archiveRows(data,owner){return data.map(r=>{
@@ -55,7 +58,7 @@ function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[
   return rows.map(r=>{let status='eligible',reason='';if(r.owner!==owner){status='keep';reason='Different account';}
     else if([r.id,r.wrapper,r.parent,r.conv].some(x=>x&&protectedIds.has(x))){status='keep';reason='Excluded thread';}
     else if(r.kind==='repost'&&cfg.reposts!=='all'){status='keep';reason='Reposts disabled';}
-    else if(!all&&r.kind==='post'&&(!Number.isFinite(r.date)||r.date>=before||Number.isFinite(r.liveDate)&&r.liveDate>=before)){status='keep';reason='At/after cutoff or unknown date';}
+    else if(before!==null&&r.kind==='post'&&(!Number.isFinite(r.date)||r.date>=before||Number.isFinite(r.liveDate)&&r.liveDate>=before)){status='keep';reason='At/after cutoff or unknown date';}
     else if(!id(r.id)){status='review';reason='Exact post ID missing';}
     else if(ex.length&&(unknownEx||!known(r))&&!yes.has(r.key)){status='review';reason='Verify outside every excluded thread';}
     return {...r,status,reason};});}

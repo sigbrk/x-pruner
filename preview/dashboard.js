@@ -8,7 +8,18 @@ const status=s=>{
   if(!countdown||Number(countdown[1])%10===0||Number(countdown[1])<=3)trace.write(s);
 };const err=e=>status('Stopped: '+(e.message||e));
 const configs=['username','before','reposts','exclusions'];
-function readCfg(){return {username:P.handle($('username').value.trim()),before:$('before').value,reposts:$('reposts').value,exclusions:$('exclusions').value,allPosts:$('allPosts').checked};}
+function readBefore(){
+  const input=$('before');
+  // Firefox can expose an incomplete date as an empty value.
+  if(!$('allPosts').checked&&input.validity?.badInput)throw Error('Complete the cutoff date or clear it for all dates.');
+  return input.value;
+}
+function scopeText(){
+  if(cfg.allPosts)return 'All dates and threads (cutoff and thread exclusions ignored).';
+  const dates=cfg.before?`Posts strictly before ${cfg.before} UTC`:'All dates';
+  return dates+(cfg.exclusions.trim()?' · Thread exclusions apply.':' · No thread exclusions.');
+}
+function readCfg(){return {username:P.handle($('username').value.trim()),before:readBefore(),reposts:$('reposts').value,exclusions:$('exclusions').value,allPosts:$('allPosts').checked};}
 function readyRows(){return view.filter(r=>r.status==='eligible');}
 function allBatch(){return $('batchScope').value!=='selected';}
 function syncScopeControls(){
@@ -69,7 +80,7 @@ function render(){
   $('all').disabled=working||!ready.length;
   $('none').disabled=working||!included;
   $('batchSummary').textContent=allBatch()?`All ${ready.length} ready posts included — no selection needed.`:`${selected.size} of ${ready.length} ready posts individually selected.`;
-  $('batchMode').textContent=cfg.allPosts?'All discovered posts: cutoff and thread exclusions ignored.':'Only posts matching the saved cutoff and thread exclusions.';
+  $('batchMode').textContent=scopeText();
   $('run').textContent=`Start batch (up to ${Math.min(5,included,P.budget(log,Date.now()).remaining)})`;
   syncScopeControls();
   const type=$('filter').value;
@@ -422,11 +433,11 @@ async function run(){
   if(!P.budget(log,Date.now()).remaining)throw Error('Rolling 24-hour attempt limit reached.');
   const before=cfg.allPosts?null:P.cutoff(cfg.before),each=$('each').checked;
   const count=Math.min(5,plan.length,P.budget(log,Date.now()).remaining);
-  const scope=cfg.allPosts?'All dates and threads (previous exclusions ignored).':'Saved cutoff and thread exclusions apply to authored posts.';
+  const scope=scopeText();
   const repostNote=!cfg.allPosts&&plan.some(r=>r.kind==='repost')?'\nReposts included regardless of date.':'';
   const retryIds=plan.slice(0,count).filter(retry).map(r=>r.id);
   const retryNote=retryIds.length?'\nIncludes requeued IDs '+retryIds.join(', '):'';
-  trace.write(`Plan · ${plan.length} queued · up to ${count} attempts · ${cfg.allPosts?'all dates':'filtered'} · waiting for batch approval`);
+  trace.write(`Plan · ${plan.length} queued · up to ${count} attempts · ${scope} · waiting for batch approval`);
   if(!confirm(`Permanently remove up to ${count} of ${plan.length} ${useAll?'ready':'selected'} items from @${cfg.username}?\n${scope}${repostNote}${retryNote}`)){status('Batch cancelled. Nothing deleted.');return;}
   trace.write('Approved · locating X tab');
   const tab=await chosen(true);
@@ -480,8 +491,8 @@ async function run(){
 function openView(kind){return task(async()=>{
   const owner=inputOwner();
   const search=kind==='search';
-  if(search&&!$('allPosts').checked)P.cutoff($('before').value);
-  const query='from:'+owner+($('allPosts').checked?'':' until:'+$('before').value);
+  const date=search&&!$('allPosts').checked?readBefore():'';
+  const query='from:'+owner+(P.cutoff(date)===null?'':' until:'+date);
   const url=search?`https://x.com/search?q=${encodeURIComponent(query)}&src=typed_query&f=live`:`https://x.com/${owner}`;
   const candidates=(await xTabs()).filter(t=>{
     if(P.discoveryKind(t.url,owner)!==(search?'search':'profile'))return false;

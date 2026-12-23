@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.2.7'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.2.8'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -61,14 +61,15 @@ test('Detect profile tab is read-only and updates automatically matched account'
   h.el('username').value='nobody';await h.el('refresh').onclick();
   assert.match(h.el('tabMatch').textContent,/No matching tab for @nobody/);
 });
-test('Search requires date but not saved config, and remains preferred for discovery',async()=>{
+test('Search uses from alone with a blank cutoff and adds until only with a date',async()=>{
   const h=await setup([{id:3,url:'https://x.com/alice',windowId:1}],{saved:{cfg:{username:'alice',before:'2022-01-01'}}});
   h.el('username').value='alice';h.el('before').value='';await h.el('openSearch').onclick();
-  assert.equal(h.calls.length,0);assert.match(h.el('status').textContent,/cutoff/);
+  assert.equal(new URL(h.calls[0][1].url).searchParams.get('q'),'from:alice');
+  h.calls.length=0;
   h.el('before').value='2022-01-01';await h.el('openSearch').onclick();
-  assert.equal(h.calls[0][0],'create');assert.match(h.calls[0][1].url,/from%3Aalice/);
+  assert.equal(h.calls[0][0],'create');assert.equal(new URL(h.calls[0][1].url).searchParams.get('q'),'from:alice until:2022-01-01');
   await h.el('refresh').onclick();assert.match(h.el('tabMatch').textContent,/Matched @alice · search/);
-  assert.equal(await vm.runInContext('chosen()',h.context),9999);
+  assert.equal(await vm.runInContext('chosen()',h.context),10000);
 });
 
 const old=Date.parse('2020-01-01T00:00:00Z');
@@ -377,4 +378,52 @@ test('reconnects on outgoing document and does not replay a disconnected prepare
   assert.match(h.el('liveLog').textContent,/Outgoing document/);
   assert.match(h.el('liveLog').textContent,/prepare delivery failed/);
   assert.equal(saved.log?.length||0,0);
+});
+
+test('clearing a saved cutoff enables all dates and sends null only for the non-excluded post',async()=>{
+  const saved={cfg:{...savedCfg,exclusions:'10001'},rows:[readyPost(1,{archive:true}),readyPost(2,{archive:true,date:null})]};
+  const prepared=[];
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:m=>{
+    if(m.cmd==='check')return {};
+    if(m.cmd==='prepare'){prepared.push([m.item.id,m.before]);return {blocked:'Test completed'};}
+    throw Error('Unexpected command');
+  }});
+  assert.match(h.el('batchMode').textContent,/2022-01-01 UTC/);
+  assert.match(h.el('counts').textContent,/0 ready to delete/);
+  h.el('before').value='';
+  await h.el('save').onclick();
+  assert.equal(saved.cfg.before,'');
+  assert.equal(saved.cfg.allPosts,false);
+  assert.match(h.el('counts').textContent,/1 ready to delete/);
+  await h.el('run').onclick();
+  assert.match(h.prompts[0],/All dates · Thread exclusions apply/);
+  assert.deepEqual(prepared,[['10002',null]]);
+});
+test('partial date input cannot accidentally remove the saved cutoff',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({})});
+  h.el('before').value='';
+  h.el('before').validity={badInput:true};
+  for(const action of ['save','openSearch','run']){
+    await h.el(action).onclick();
+    assert.match(h.el('status').textContent,/Complete the cutoff/);
+  }
+  assert.equal(saved.cfg.before,'2022-01-01');
+  assert.equal(h.calls.length,0);
+  assert.equal(h.prompts.length,0);
+});
+test('fresh archive import works with only a handle and no cutoff or override',async()=>{
+  const saved={};
+  const h=await setup([],{saved,locks:true,removalMock:()=>({})});
+  h.el('username').value='alice';
+  h.el('files').files=[
+    {name:'account.js',text:async()=>'window.YTD.account.part0 = [{"account":{"username":"alice"}}]'},
+    {name:'tweets.js',text:async()=>'window.YTD.tweets.part0 = [{"tweet":{"id_str":"12345"}},{"tweet":{"id_str":"12346","created_at":"2026-12-01T12:00:00Z"}}]'}
+  ];
+  await h.el('import').onclick();
+  assert.match(h.el('counts').textContent,/2 ready to delete/);
+  assert.equal(saved.cfg.before,'');
+  assert.equal(saved.cfg.allPosts,false);
+  await h.el('run').onclick();
+  assert.match(h.prompts[0],/All dates · No thread exclusions/);
 });

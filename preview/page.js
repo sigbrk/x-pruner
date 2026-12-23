@@ -85,7 +85,7 @@ function cards(detailId=null,stats){
   if(stats)stats.articles=articles.length;
   return articles.map(a=>cardInfo(a,detailId,stats)).filter(Boolean);
 }
-function scanPage(owner,reposts){const path=location.pathname.toLowerCase();const isProfile=path===`/${owner}`||path===`/${owner}/with_replies`;const query=new URLSearchParams(location.search).get('q')||'';const isSearch=path==='/search'&&query.toLowerCase().split(/\s+/).includes('from:'+owner);if(!isProfile&&!isSearch)throw Error('Open your own profile, Replies, or the configured old-post search.');const out=[];for(const c of cards()){
+function scanPage(owner,reposts){const path=location.pathname.toLowerCase();const isProfile=path===`/${owner}`||path===`/${owner}/with_replies`;const query=new URLSearchParams(location.search).get('q')||'';const isSearch=path==='/search'&&query.toLowerCase().split(/\s+/).includes('from:'+owner);if(!isProfile&&!isSearch)throw Error('Open your own profile, Replies, or the configured post search.');const out=[];for(const c of cards()){
   const social=test('socialContext',c.a).map(txt);const isRepost=isProfile&&social.some(s=>/^you (?:reposted|retweeted)$/i.test(s))&&test('unretweet',c.a).length===1;
   if(isRepost){if(reposts==='all')out.push({key:'r:'+c.id,id:c.id,kind:'repost',date:null,owner,author:c.author,text:c.text,live:true,archive:false});continue;}
   if(c.author!==owner||social.some(s=>/reposted|retweeted/i.test(s)))continue;
@@ -96,7 +96,7 @@ function target(item,owner,before,stats){
   const matches=cards(item.id,stats).filter(c=>c.id===item.id);
   if(!matches.length)return null;const c=one(matches,'exact post');if(item.kind==='post'){
   if(c.author!==owner)throw Error('Post ownership mismatch.');
-  // An explicit null cutoff is only sent for the user's all-posts mode.
+  // A blank date or the all-posts override sends an explicit null cutoff.
   // Missing/invalid cutoff values never silently disable date protection.
   if(before!==null&&(!Number.isFinite(before)||!Number.isFinite(item.date)||!Number.isFinite(c.date)||c.date>=before||Math.abs(c.date-item.date)>=1000))throw Error('Post timestamp or cutoff mismatch.');
 }if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
