@@ -148,17 +148,20 @@ test('menu selector failure stops with diagnostics without a hold or skipping th
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare']);
 });
 
-test('inactive X tab gets one foreground selector retry without skipping or repeating deletion',async()=>{
+test('inactive tab is activated before opening any menu, without repeating preparation',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};let prepared=0;
   const h=await setup([{...ownTab,active:false}],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
     if(cmd==='check')return {};
-    if(cmd==='prepare'){prepared++;return prepared===1?{blocked:'menu missing',diagnostics:[]}:{nonce:'n'};}
+    if(cmd==='prepare'){prepared++;return {nonce:'n'};}
     if(cmd==='commit')return {verified:true};
     throw Error('Unexpected '+cmd);
   }});
   await h.el('run').onclick();
   assert.equal(saved.log.length,1);assert.equal(saved.log[0].state,'confirmed');
-  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','prepare','commit']);
+  assert.equal(prepared,1);
+  const activation=h.calls.findIndex(c=>c[0]==='update'&&c[2].active);
+  assert.ok(activation>=0&&activation<h.calls.findIndex(c=>c[2]==='prepare'));
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit']);
 });
 
 function attempt(id='10002',state='reviewed-no-retry'){
@@ -289,4 +292,24 @@ test('rechecking cannot override exclusions or bypass manual selection',async()=
   await h.el('run').onclick();
   assert.equal(h.prompts.length,0);
   assert.equal(h.calls.filter(c=>c[2]==='commit').length,0);
+});
+
+test('confirmation timeout leaves the post queued and reports raw and visible counts',async()=>{
+  for(const stage of ['prepare','commit']){
+    const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+    const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+      if(cmd==='check')return {};
+      if(cmd===stage)return {blocked:'Delete confirmation unavailable',diagnostics:{matched:1,visible:0},notSent:stage==='commit'};
+      if(cmd==='prepare')return {nonce:'prepare'};
+      throw Error('Unexpected '+cmd);
+    }});
+    await h.el('run').onclick();
+    assert.equal(saved.log?.length||0,0);
+    assert.equal(saved.hold,undefined);
+    assert.match(h.el('counts').textContent,/2 ready to delete/);
+    assert.match(h.el('status').textContent,/Delete confirmation unavailable/);
+    assert.equal(JSON.parse(h.el('selectorDetails').textContent).matched,1);
+    assert.equal(h.calls.filter(c=>c[2]==='prepare').length,1);
+    assert.equal(h.calls.filter(c=>c[2]==='verifyRemoval').length,0);
+  }
 });

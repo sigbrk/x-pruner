@@ -28,15 +28,25 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link,...makeButtons(buttons),...(quoteButtons.length?[node('DIV',{'role':'link'},makeButtons(quoteButtons))]:[])]);
   const cell=node('DIV',{'data-testid':cellTestId},[article,...makeButtons(cellButtons),...(otherArticle?[node('ARTICLE',{},[])]:[])]);
   let visible=!missing&&!delay,clicks=0,dispatch,observer;
-  let overlay=null;
-  function connectMenu({flash=false}={}){
+  let overlay=null,afterSleep=null;
+  const afterTick=fn=>{afterSleep=fn;};
+  function connectMenu({flash=false,delaySheet=0,wrong=false,duplicate=false,disabled=false}={}){
     const button=article.querySelectorAll('button')[0];
     button.click=()=>{
       const del=node('BUTTON',{role:'menuitem',text:'Delete'});
       overlay=node('DIV',{role:'menu'},[del]);
       del.click=()=>{
-        const confirm=node('BUTTON',{'data-testid':'confirmationSheetConfirm',text:'Delete'});
-        overlay=node('DIV',{role:'dialog',text:'Delete post?'},[confirm]);
+        // Match the observed nested button and separate Cancel control.
+        const label=node('SPAN',{text:'Delete'});
+        const confirm=node('BUTTON',{'data-testid':'confirmationSheetConfirm',role:'button',type:'button'},
+          [node('DIV',{},[node('DIV',{},[node('SPAN',{},[label])])])]);
+        confirm.textContent=label.textContent;
+        confirm.disabled=disabled;
+        const cancel=node('BUTTON',{text:'Cancel'});
+        const sheet=node('DIV',{role:'alertdialog',text:wrong?'Delete message?':'Delete post?'},[confirm,cancel,...(duplicate?[node('BUTTON',confirm.attrs)]:[])]);
+        overlay=null;
+        if(delaySheet)afterTick(()=>{clock+=delaySheet;overlay=sheet;});
+        else overlay=sheet;
         confirm.click=()=>{
           clicks++;visible=false;overlay=null;
           if(flash){
@@ -59,9 +69,9 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[]),...(overlay?[overlay]:[])]).querySelectorAll(sel)};
   let clock=old;
   class FakeDate extends Date{static now(){return clock;}}
-  const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(fn){dispatch=fn;}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
+  const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
   vm.runInContext(source,context);
-  return {connectMenu,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
+  return {connectMenu,hideSheet(){const sheet=overlay;overlay=null;return ()=>{overlay=sheet;};},afterTick,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
 }
 test('full purge matches exact ID and author with no timestamp element',()=>{
   const {lookup,item}=fixture();assert.equal(lookup.target(item,'alice',null).id,item.id);
@@ -151,5 +161,45 @@ test('full content-script path captures a transient toast and consumes each nonc
     else assert.equal(result.needsVerification,true,result.error);
     const again=await h.send('commit',{nonce:prep.nonce});
     assert.match(again.error,/stale/);assert.equal(h.clicks(),1);
+  }
+});
+
+test('a late timer still checks the mounted sheet before reporting a timeout',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.connectMenu({flash:true,delaySheet:21000});
+  const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+  assert.ok(prep.nonce,JSON.stringify(prep));
+  assert.equal(h.clicks(),0);
+  const result=await h.send('commit',{nonce:prep.nonce});
+  assert.equal(result.verified,true);
+  assert.equal(h.clicks(),1);
+});
+test('a temporarily missing sheet during commit is reacquired without replaying the menu',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.connectMenu({flash:true});
+  const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+  h.afterTick(h.hideSheet());
+  const result=await h.send('commit',{nonce:prep.nonce});
+  assert.equal(result.verified,true);
+  assert.equal(h.clicks(),1);
+});
+test('an absent sheet at commit returns an explicit no-click result',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.connectMenu({flash:true});
+  const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+  h.hideSheet();
+  const result=await h.send('commit',{nonce:prep.nonce});
+  assert.equal(result.notSent,true);
+  assert.equal(result.diagnostics.matched,0);
+  assert.equal(h.clicks(),0);
+});
+test('wrong, ambiguous and disabled confirmations never authorize a click',async()=>{
+  for(const spec of [{wrong:true},{duplicate:true},{disabled:true}]){
+    const h=fixture({buttons:[{'data-testid':'caret'}]});
+    h.connectMenu(spec);
+    const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+    assert.match(prep.blocked,/No deletion sent/);
+    assert.equal(prep.nonce,undefined);
+    assert.equal(h.clicks(),0);
   }
 });

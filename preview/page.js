@@ -63,7 +63,7 @@ function target(item,owner,before){const path=location.pathname.match(/\/status\
 }if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
 async function waitTarget(item,owner,before,ms=15000){const end=Date.now()+ms;do{await health(owner);const c=target(item,owner,before);if(c)return c;await sleep(250);}while(Date.now()<end);return null;}
 function requireTarget(item,owner,before){const c=target(item,owner,before);if(!c)throw Error(`Exact post ${item.id} disappeared after preparation.`);return c;}
-async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;while(Date.now()<end){try{const v=fn();if(v)return v;}catch(e){last=e;}await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
+async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;for(;;){try{const v=fn();if(v)return v;}catch(e){last=e;}if(Date.now()>=end)break;await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
 function deletionToast(){
   const success=/^(?:(?:your |the )?(?:post|tweet) (?:(?:was|has been|is) )?(?:successfully )?deleted(?: successfully)?|successfully deleted (?:your |the )?(?:post|tweet)|(?:post|tweet) deletion successful)[.!]?$/i;
   return qs('[data-testid="toast"],[role="status"],[role="alert"]').some(e=>
@@ -195,17 +195,123 @@ async function waitAction(item,owner,before,ms=8000){
   }while(Date.now()<end);
   return {blocked:`Post ${item.id}: ${item.kind==='repost'?'undo repost':'action menu'} selector matched ${count} controls. No deletion attempted; see selector diagnostics.`,diagnostics};
 }
+// The final sheet is mounted outside the post article. Find its button in
+// the document, then verify the surrounding dialog before allowing a click.
+function confirmationState(){
+  const raw=Array.from(document.querySelectorAll('[data-testid="confirmationSheetConfirm"]'));
+  const visible=raw.filter(e=>e.getClientRects().length&&
+    !['hidden','collapse'].includes(getComputedStyle(e).visibility)&&
+    !e.closest('[hidden],[inert],[aria-hidden="true"]'));
+  const diagnostics={stage:'delete confirmation',tab:document.visibilityState,
+    matched:raw.length,visible:visible.length};
+  if(visible.length!==1)return {diagnostics};
+  const button=visible[0];
+  if(button.disabled||button.getAttribute('aria-disabled')==='true'){
+    return {diagnostics:{...diagnostics,disabled:true}};
+  }
+  const dialog=button.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-testid="confirmationSheetDialog"],dialog');
+  const correctLabel=/^delete$/i.test(txt(button));
+  const correctDialog=!!dialog&&/\bdelete (?:this |your )?(?:post|tweet)\s*\?/i.test(txt(dialog));
+  if(!correctLabel||!correctDialog||button.closest('article')){
+    return {diagnostics:{...diagnostics,correctDialog,correctLabel}};
+  }
+  return {button,dialog,diagnostics};
+}
+
+// A background tab can suspend timers until after the deadline. React can
+// also replace the control between preparation and commit. Wake on DOM changes
+// and always examine the current document before deciding the wait expired.
+function waitForSheet(ms){
+  return new Promise((resolve,reject)=>{
+    let timer,observer,finished=false;
+    const end=Date.now()+ms;
+    function cleanup(){
+      finished=true;
+      observer?.disconnect();
+      if(timer!==undefined)clearTimeout(timer);
+    }
+    function probe(){
+      if(finished)return;
+      try{
+        const state=confirmationState();
+        if(state.button||Date.now()>=end){
+          cleanup();
+          resolve(state);
+        }
+      }catch(e){cleanup();reject(e);}
+    }
+    function poll(){
+      probe();
+      if(!finished)timer=setTimeout(poll,Math.min(250,Math.max(1,end-Date.now())));
+    }
+    if(typeof MutationObserver==='function'){
+      observer=new MutationObserver(probe);
+      observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,
+        attributeFilter:['role','data-testid','style','class','hidden','inert','aria-hidden','disabled','aria-disabled']});
+    }
+    poll();
+  });
+}
+function sheetFailure(item,state){
+  const d=state.diagnostics;
+  const reason=!d.matched?'did not appear':d.visible!==1?
+    'was hidden or ambiguous':d.disabled?'was disabled':'did not match the Delete post dialog';
+  return {blocked:`Delete confirmation for ${item.id} ${reason}. No deletion sent. See selector diagnostics.`,
+    diagnostics:d};
+}
 let prepared=null;
-async function prepare(item,owner,before){prepared=null;const c=await waitTarget(item,owner,before);if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');const action=await waitAction(item,owner,before);if(action.unavailable||action.blocked)return action;await health(owner);if(item.kind==='repost'){
-  action.control.click();const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
-}else{
-  action.control.click();const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));del.click();await waitFor(()=>one(test('confirmationSheetConfirm'),'delete confirmation'));
-}await health(owner);const nonce=crypto.randomUUID();prepared={nonce,item,owner,before};return {nonce};}
-async function commit(nonce){const p=prepared;prepared=null;if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');const {item,owner,before}=p;await health(owner);const c=requireTarget(item,owner,before);
-if(item.kind==='repost'){
-  one(test('unretweet',c.a).filter(e=>outer(e,c.a)),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');return clickAndObserve(b,item,owner);
-}else{
-  const b=one(test('confirmationSheetConfirm'),'delete confirmation');const d=b.closest('[role="dialog"], [role="alertdialog"]');if(!d||!/^delete$/i.test(txt(b))||!/delete (?:this |your )?(?:post|tweet)/i.test(txt(d)))throw Error('Unexpected confirmation text.');if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');return clickAndObserve(b,item,owner);
-}}
+async function prepare(item,owner,before){
+  prepared=null;
+  const c=await waitTarget(item,owner,before);
+  if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};
+  if(qs('[role="dialog"],[role="alertdialog"],[role="menu"],[aria-modal="true"],[data-testid="confirmationSheetConfirm"]').length){
+    throw Error('Close existing menus and dialogs first.');
+  }
+  const action=await waitAction(item,owner,before);
+  if(action.unavailable||action.blocked)return action;
+  await health(owner);
+  requireTarget(item,owner,before);
+  action.control.click();
+  let dialog=null;
+  if(item.kind==='repost'){
+    const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));
+    if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
+  }else{
+    const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));
+    requireTarget(item,owner,before);
+    del.click();
+    const sheet=await waitForSheet(20000);
+    if(!sheet.button){await health(owner);return sheetFailure(item,sheet);}
+    dialog=sheet.dialog;
+  }
+  await health(owner);
+  const nonce=crypto.randomUUID();
+  prepared={nonce,item,owner,before,dialog};
+  return {nonce};
+}
+async function commit(nonce){
+  const p=prepared;
+  prepared=null;
+  if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');
+  const {item,owner,before}=p;
+  if(item.kind==='repost'){
+    await health(owner);
+    const c=requireTarget(item,owner,before);
+    one(test('unretweet',c.a).filter(e=>outer(e,c.a)),'existing repost button');
+    const b=one(test('unretweetConfirm'),'Undo repost control');
+    if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');
+    return clickAndObserve(b,item,owner);
+  }
+  await waitForSheet(4000);
+  await health(owner);
+  requireTarget(item,owner,before);
+  const state=confirmationState();
+  if(!state.button||state.dialog!==p.dialog){
+    if(state.button)state.diagnostics.dialogReplaced=true;
+    return {...sheetFailure(item,state),notSent:true};
+  }
+  if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');
+  return clickAndObserve(state.button,item,owner);
+}
 B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner,8000);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
 })();

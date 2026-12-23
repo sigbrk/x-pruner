@@ -293,6 +293,20 @@ async function recheck(){
   }catch(e){await stopHold(e.message);throw e;}
   finally{await B.storage.local.remove('activePrune');}
 }
+function showBlocked(result){
+  if(result.diagnostics){
+    $('selectorDetails').textContent=JSON.stringify(result.diagnostics,null,2);
+    $('selectorPanel').hidden=false;
+    $('selectorPanel').open=true;
+  }
+  status('Stopped: '+(result.blocked||result.unavailable));
+}
+async function foregroundPost(tab,item){
+  const current=await B.tabs.get(tab);
+  if(!P.sameStatusPage(current.url,item.id))throw Error('The X tab changed before the menu opened.');
+  if(!current.active)await B.tabs.update(tab,{active:true});
+  await B.windows.update(current.windowId,{focused:true});
+}
 async function executeRemoval(tab,item,nonce){
   const entry={key:item.key,id:item.id,kind:item.kind,owner:cfg.username,at:Date.now(),state:'pending',runId};
   log.push(entry);
@@ -304,6 +318,14 @@ async function executeRemoval(tab,item,nonce){
     catch(e){
       if(!pageError(e.message))throw e;
       result={needsVerification:true};
+    }
+    if(result.notSent===true&&result.blocked){
+      // Only the explicit pre-click response can cancel a pending entry.
+      // A lost response still requires read-only verification.
+      const remaining=log.filter(e=>e!==entry);
+      await B.storage.local.set({log:remaining});
+      log=remaining;
+      return result;
     }
     if(result.needsVerification)result=await verification(tab,item);
     await saveOutcome(entry,result);
@@ -363,35 +385,17 @@ async function run(){
       await message(tab,'check',{owner:cfg.username});
       if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`))break;
       if(stopped)break;
-      const request={item,owner:cfg.username,before};
-      let prep=await message(tab,'prepare',request);
+      await foregroundPost(tab,item);
       if(stopped)break;
-      if(prep.blocked||prep.unavailable){
-        const current=await B.tabs.get(tab);
-        if(!current.active){
-          status('Activating X to locate the post controls…');
-          await B.tabs.update(tab,{active:true});
-          await B.windows.update(current.windowId,{focused:true});
-          await sleep(1000);
-          if(stopped)break;
-          prep=await message(tab,'prepare',request);
-        }
-      }
+      const prep=await message(tab,'prepare',{item,owner:cfg.username,before});
       if(stopped)break;
-      if(prep.blocked||prep.unavailable){
-        if(prep.diagnostics){
-          $('selectorDetails').textContent=JSON.stringify(prep.diagnostics,null,2);
-          $('selectorPanel').hidden=false;
-          $('selectorPanel').open=true;
-        }
-        status('Stopped: '+(prep.blocked||prep.unavailable));
-        return;
-      }
+      if(prep.blocked||prep.unavailable)return showBlocked(prep);
       if(!prep.nonce)throw Error('Missing X tab response.');
       await checkHold();
       if(stopped)break;
       attempts++;
       const entry=await executeRemoval(tab,item,prep.nonce);
+      if(entry.notSent)return showBlocked(entry);
       if(entry.state==='still-present'){
         status(`Stopped · ${item.id} is still visible. Use Recheck to requeue it.`);
         return;
