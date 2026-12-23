@@ -6,7 +6,7 @@ const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare,observeRemoval,waitAction,postActionMenus};})();');
 const old=Date.parse('2021-01-01T00:00:00Z');
 const snowflake=String((BigInt(old)-1288834974657n)<<22n);
-function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null,buttons=[],cellButtons=[],quoteButtons=[],cellTestId="cellInnerDiv",otherArticle=false}={}){
+function fixture({id='12345',author='alice',linkSuffix='',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null,buttons=[],cellButtons=[],quoteButtons=[],cellTestId="cellInnerDiv",otherArticle=false}={}){
   const node=(tag,attrs={},children=[])=>{
     const n={tagName:tag,attrs,children,parent:null,href:attrs.href,textContent:attrs.text||'',getClientRects:()=>[1],getAttribute:k=>attrs[k]??null,contains:e=>e===n||children.some(c=>c.contains(e))};
     children.forEach(c=>{c.parent=n;c.parentElement=n;});
@@ -23,12 +23,12 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const a=(href,children=[])=>node('A',{href:'https://x.com'+href},children);
   const profile=node('A',{'data-testid':'AppTabBar_Profile_Link',href:'https://x.com/alice'});
   const name=node('DIV',{'data-testid':'User-Name'},[a('/'+author),...(headerId?[a('/'+author+'/status/'+headerId,[node('TIME',{datetime:headerDate})])]:[])]);
-  const link=a('/'+author+'/status/'+id);
+  const link=a('/'+author+'/status/'+id+linkSuffix);
   const makeButtons=specs=>specs.map(attrs=>node('BUTTON',attrs));
   const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link,...makeButtons(buttons),...(quoteButtons.length?[node('DIV',{'role':'link'},makeButtons(quoteButtons))]:[])]);
   const cell=node('DIV',{'data-testid':cellTestId},[article,...makeButtons(cellButtons),...(otherArticle?[node('ARTICLE',{},[])]:[])]);
   let visible=!missing&&!delay,clicks=0,dispatch,observer;
-  const events=[];
+  const events=[],progress=[];
   let overlay=null,afterSleep=null;
   const afterTick=fn=>{afterSleep=fn;};
   function connectMenu({flash=false,delaySheet=0,wrong=false,duplicate=false,disabled=false,stayOpen=false,slowClose=false}={}){
@@ -76,9 +76,17 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[]),...(overlay?[overlay]:[])]).querySelectorAll(sel)};
   let clock=old;
   class FakeDate extends Date{static now(){return clock;}}
-  const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
+  const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{sendMessage:async m=>progress.push(m),onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
   vm.runInContext(source,context);
-  return {events,connectMenu,hideSheet(){const sheet=overlay;overlay=null;return ()=>{overlay=sheet;};},afterTick,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
+  return {events,progress,replaceButton(){
+    const original=article.querySelectorAll('button')[0];
+    const fresh=node('BUTTON',original.attrs);
+    fresh.parent=fresh.parentElement=article;
+    fresh.click=original.click;
+    original.isConnected=false;
+    original.click=()=>{throw Error('Clicked detached button');};
+    article.children.splice(article.children.indexOf(original),1,fresh);
+  },connectMenu,hideSheet(){const sheet=overlay;overlay=null;return ()=>{overlay=sheet;};},afterTick,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
 }
 test('full purge matches exact ID and author with no timestamp element',()=>{
   const {lookup,item}=fixture();assert.equal(lookup.target(item,'alice',null).id,item.id);
@@ -230,4 +238,42 @@ test('popup remaining open stops after one click and never requests a reload',as
   assert.match(result.error,/popup did not close/);
   assert.equal(result.needsVerification,undefined);
   assert.equal(h.clicks(),1);
+});
+
+test('detail analytics identifies exact post without permalink but never a quote or conflicting article',()=>{
+  const f=fixture({linkSuffix:'/analytics'});
+  assert.equal(f.lookup.target(f.item,'alice',null).via,'analytics');
+  for(const spec of [{quoted:true},{headerId:'98765'},{linkSuffix:'/photo/1'}]){
+    const h=fixture({linkSuffix:'/analytics',...spec});
+    assert.equal(h.lookup.target(h.item,'alice',null),null);
+  }
+});
+test('check rejects the outgoing document before reading its account',async()=>{
+  const h=fixture();
+  const result=await h.send('check',{expectedId:'654321',owner:'bob',traceToken:'test'});
+  assert.equal(result.documentChanged,true);
+  assert.equal(h.events.length,0);
+});
+test('uses the remounted button and streams menu, delayed popup, confirmation and dismissal in order',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret',role:'button','aria-label':'More'}]});
+  h.connectMenu({delaySheet:3500,flash:true});
+  h.afterTick(h.replaceButton);
+  const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null,traceToken:'a'});
+  assert.ok(prep.nonce,prep.error);
+  assert.equal(h.clicks(),0);
+  assert.ok(h.progress.every(m=>m.token==='a'&&m.type==='pruner-progress'));
+  const result=await h.send('commit',{nonce:prep.nonce,traceToken:'b'});
+  assert.ok(result.verified,result.error);
+  assert.equal(h.clicks(),1);
+  const trace=h.progress.map(m=>m.detail).join('\n');
+  assert.match(trace,/replaced after scroll=true.*Clicking More menu.*Delete matches=1.*Delete menu item clicked.*matched=0.*matched=1.*ready and stable.*Clicking final Delete button.*Waiting for popup to close.*Removal verified/s);
+  assert.doesNotMatch(trace,/alice|12345|https:|nonce/);
+  assert.equal(h.progress.at(-1).token,'b');
+});
+test('missing article reports progress through timeout without any click',async()=>{
+  const h=fixture({missing:true});
+  const r=await h.send('prepare',{item:h.item,owner:'alice',before:null,traceToken:'t'});
+  assert.ok(r.unavailable);
+  assert.ok(h.progress.filter(m=>m.detail.includes('articles=0')).length>=6);
+  assert.equal(h.events.length,0);
 });

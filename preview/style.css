@@ -3,3 +3,11 @@
 .entry-toggle{display:flex;align-items:flex-start;justify-content:center;min-width:38px;min-height:40px;margin:0;padding:8px 4px;box-sizing:border-box;cursor:pointer}.entry-toggle input{width:18px;height:18px;cursor:pointer}
 
 #currentRun{overflow-wrap:anywhere}#currentRun:empty,#hold:empty,#recovery:empty{display:none}#recovery{font-weight:600}#historyPanel{margin-top:12px}
+
+#tracePanel{margin-top:16px;border-top:1px solid var(--line)}
+#tracePanel h3{font-size:16px;margin:0 auto 0 0}
+#liveStep{font-size:14px;overflow-wrap:anywhere}
+#liveLog{box-sizing:border-box;min-height:7rem;max-height:clamp(15rem,34vh,26rem);background:#8881;border:1px solid var(--line);border-radius:6px;padding:12px;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,monospace;overflow-anchor:none}
+.logWindow{padding:12px}
+.logWindow #tracePanel{margin:0;border:0}
+.logWindow #liveLog{height:calc(100vh - 145px);max-height:none}

@@ -2,6 +2,22 @@
 'use strict';
 if(globalThis.__xPrunerInstalled)return;globalThis.__xPrunerInstalled=true;
 const B=globalThis.browser||globalThis.chrome;
+// Progress is best effort. A closed dashboard must never stall the click path.
+let traceToken=null;
+function report(detail){
+  if(!traceToken)return;
+  try{B.runtime.sendMessage({type:'pruner-progress',token:traceToken,detail}).catch(()=>{});}catch{}
+}
+function progress(label,ms){
+  const start=Date.now();
+  let next=0,last='';
+  return detail=>{
+    const now=Date.now();
+    if(!traceToken||(detail===last&&now<next))return;
+    last=detail;next=now+2000;
+    report(`${label} · ${((now-start)/1000).toFixed(1)}/${ms/1000}s · ${detail}`);
+  };
+}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const qs=(sel,root=document)=>Array.from(root.querySelectorAll(sel)).filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden');
 const one=(arr,label)=>{if(arr.length!==1)throw Error(`Expected exactly one ${label}; found ${arr.length}.`);return arr[0];};
@@ -10,10 +26,12 @@ const test=(s,root=document)=>qs(`[data-testid="${s}"]`,root);
 function identity(){const a=one(test('AppTabBar_Profile_Link'),'signed-in profile link');const m=new URL(a.href||a.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i);if(!m)throw Error('Cannot identify signed-in X account.');return m[1].toLowerCase();}
 async function checkWarnings(owner){if(!['x.com','twitter.com'].includes(location.hostname)||!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Wrong site/account.');if(/\/(?:account\/access|i\/flow|challenge|login)(?:\/|$)/i.test(location.pathname))throw Error('Login or account challenge detected.');if(qs('iframe[src*="captcha"], iframe[src*="arkoselabs"], iframe[src*="challenge"]').length)throw Error('Challenge detected.');if(qs('[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid="toast"]').some(e=>/rate limit|temporarily (?:restricted|locked|limited)|account (?:is |has been )?(?:suspended|locked)|verify (?:that )?you are human|unusual activity|try again later|something went wrong/i.test(txt(e))))throw Error('X warning or restriction detected.');const {hold}=await B.storage.local.get('hold');if(hold)throw Error(hold.reason); }
 async function health(owner,waitMs=0){
-  const deadline=Date.now()+waitMs;
+  const deadline=Date.now()+waitMs,update=waitMs&&progress('Signed-in account',waitMs);
   do{
     await checkWarnings(owner);
-    if(test('AppTabBar_Profile_Link').length||Date.now()>=deadline){
+    const profiles=test('AppTabBar_Profile_Link').length;
+    if(update)update(`profile links=${document.querySelectorAll('[data-testid="AppTabBar_Profile_Link"]').length} visible=${profiles}`);
+    if(profiles||Date.now()>=deadline){
       if(identity()!==owner)throw Error('Signed-in account does not match configuration.');
       return;
     }
@@ -23,20 +41,34 @@ async function health(owner,waitMs=0){
 // Exclude quote/embedded cards and body links, even when X renders them inside
 // the outer article rather than as a nested article.
 function outer(e,a){const embedded=e.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), [data-testid="tweetText"]');return e.closest('article')===a&&(!embedded||embedded===a||!a.contains(embedded));}
-function permalink(link){if(!link)return null;const u=new URL(link.href,location.origin);if(!['x.com','twitter.com'].includes(u.hostname))return null;const m=u.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{5,25})\/?$/i);return m?{author:m[1].toLowerCase(),id:m[2]}:null;}
+function permalink(link,detail=false){
+  if(!link)return null;
+  const u=new URL(link.href,location.origin);
+  if(!['x.com','twitter.com'].includes(u.hostname))return null;
+  const m=u.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{5,25})(\/analytics)?\/?$/i);
+  if(!m||(!detail&&m[3]))return null;
+  return {author:m[1].toLowerCase(),id:m[2],via:m[3]?'analytics':'permalink'};
+}
 function snowflakeDate(id){if(!/^\d{15,25}$/.test(id))return null;const date=Number((BigInt(id)>>22n)+1288834974657n);return Number.isSafeInteger(date)&&date>=1288834974657&&date<=Date.now()?date:null;}
-function cardInfo(a,detailId=null){
+function cardInfo(a,detailId=null,stats){
   const names=test('User-Name',a).filter(e=>outer(e,a));if(!names.length)return null;
+  if(stats)stats.headers++;
   const primary=names[0];const times=qs('time[datetime]',primary).filter(t=>outer(t,a));
   const profileLinks=qs('a[href]',primary).filter(e=>outer(e,a)).map(e=>new URL(e.href,location.origin)).filter(u=>['x.com','twitter.com'].includes(u.hostname));
   const ownsHeader=author=>profileLinks.some(u=>u.pathname.toLowerCase().replace(/\/$/,'')===`/${author}`);
   let post,date;
   if(detailId){
-    // The exact outer permalink and author identify the post; the date does not.
-    // Reject another post's outer timestamp even if it happens to link to this ID.
-    const headerPosts=times.map(t=>permalink(t.closest('a[href]'))).filter(Boolean);
-    if(headerPosts.some(p=>p.id!==detailId))return null;
-    const links=qs('a[href]',a).filter(e=>outer(e,a)).map(link=>({link,post:permalink(link)})).filter(({post})=>post?.id===detailId&&ownsHeader(post.author));
+    // Detail views can have an analytics link but no linked timestamp.
+    // Never rely on page position, quoted posts or an ID from the post body.
+    const outerLinks=qs('a[href]',a).filter(e=>outer(e,a))
+      .map(link=>({link,post:permalink(link,true)})).filter(x=>x.post);
+    if(stats)stats.exactLinks+=outerLinks.filter(x=>x.post.id===detailId).length;
+    if(outerLinks.some(x=>x.post.id!==detailId&&
+        (ownsHeader(x.post.author)||primary.contains(x.link)))){
+      if(stats)stats.conflicts++;
+      return null;
+    }
+    const links=outerLinks.filter(({post})=>post.id===detailId&&ownsHeader(post.author));
     if(!links.length||new Set(links.map(x=>x.post.author)).size!==1)return null;
     const match=links.find(x=>qs('time[datetime]',x.link).length)||links[0];post=match.post;const time=qs('time[datetime]',match.link)[0];
     date=time?Date.parse(time.getAttribute('datetime')):null;
@@ -48,20 +80,38 @@ function cardInfo(a,detailId=null){
   }else return null;
   const postText=test('tweetText',a).filter(x=>x.closest('article')===a)[0];return {...post,date,text:(postText?txt(postText):'').slice(0,350),a};
 }
-const cards=(detailId=null)=>test('tweet').filter(a=>a.tagName==='ARTICLE').map(a=>cardInfo(a,detailId)).filter(Boolean);
+function cards(detailId=null,stats){
+  const articles=test('tweet').filter(a=>a.tagName==='ARTICLE');
+  if(stats)stats.articles=articles.length;
+  return articles.map(a=>cardInfo(a,detailId,stats)).filter(Boolean);
+}
 function scanPage(owner,reposts){const path=location.pathname.toLowerCase();const isProfile=path===`/${owner}`||path===`/${owner}/with_replies`;const query=new URLSearchParams(location.search).get('q')||'';const isSearch=path==='/search'&&query.toLowerCase().split(/\s+/).includes('from:'+owner);if(!isProfile&&!isSearch)throw Error('Open your own profile, Replies, or the configured old-post search.');const out=[];for(const c of cards()){
   const social=test('socialContext',c.a).map(txt);const isRepost=isProfile&&social.some(s=>/^you (?:reposted|retweeted)$/i.test(s))&&test('unretweet',c.a).length===1;
   if(isRepost){if(reposts==='all')out.push({key:'r:'+c.id,id:c.id,kind:'repost',date:null,owner,author:c.author,text:c.text,live:true,archive:false});continue;}
   if(c.author!==owner||social.some(s=>/reposted|retweeted/i.test(s)))continue;
   out.push({key:'p:'+c.id,id:c.id,kind:'post',date:c.date,liveDate:c.date,owner,author:c.author,text:c.text,live:true,archive:false});
 }return out;}
-function target(item,owner,before){const path=location.pathname.match(/\/status\/(\d+)(?:\/|$)/);if(path?.[1]!==item.id)throw Error('Unexpected post page.');const matches=cards(item.id).filter(c=>c.id===item.id);if(!matches.length)return null;const c=one(matches,'exact post');if(item.kind==='post'){
+function target(item,owner,before,stats){
+  if(!onStatus(item.id))throw Error('Unexpected post page.');
+  const matches=cards(item.id,stats).filter(c=>c.id===item.id);
+  if(!matches.length)return null;const c=one(matches,'exact post');if(item.kind==='post'){
   if(c.author!==owner)throw Error('Post ownership mismatch.');
   // An explicit null cutoff is only sent for the user's all-posts mode.
   // Missing/invalid cutoff values never silently disable date protection.
   if(before!==null&&(!Number.isFinite(before)||!Number.isFinite(item.date)||!Number.isFinite(c.date)||c.date>=before||Math.abs(c.date-item.date)>=1000))throw Error('Post timestamp or cutoff mismatch.');
 }if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
-async function waitTarget(item,owner,before,ms=15000){const end=Date.now()+ms;do{await health(owner);const c=target(item,owner,before);if(c)return c;await sleep(250);}while(Date.now()<end);return null;}
+async function waitTarget(item,owner,before,ms=15000){
+  const end=Date.now()+ms,update=progress('Finding exact post',ms);
+  do{
+    await health(owner);
+    const stats={headers:0,exactLinks:0,conflicts:0};
+    const c=target(item,owner,before,stats);
+    if(traceToken)update(`articles=${stats.articles} headers=${stats.headers} exactLinks=${stats.exactLinks} conflicts=${stats.conflicts} carets=${test('caret').length}`);
+    if(c){report('Matched exact post and author via '+c.via);return c;}
+    await sleep(250);
+  }while(Date.now()<end);
+  return null;
+}
 function requireTarget(item,owner,before){const c=target(item,owner,before);if(!c)throw Error(`Exact post ${item.id} disappeared after preparation.`);return c;}
 async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;for(;;){try{const v=fn();if(v)return v;}catch(e){last=e;}if(Date.now()>=end)break;await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
 function deletionToast(){
@@ -84,10 +134,12 @@ function repostState(c){
 }
 async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false){
   const deadline=Date.now()+ms;
+  const update=progress(fresh?'Read-only verification':'Checking removal',ms);
   let state='unknown',since=0;
   do{
     // Navigation can unmount the profile link immediately after the click.
     // Never treat a redirect, a blank page or a lost message as success.
+    update(`samePage=${onStatus(item.id)} state=${state} successToast=${sawToast()}`);
     if(!fresh&&!onStatus(item.id)){
       await checkWarnings(owner);
       if(test('AppTabBar_Profile_Link').length!==1)return {needsVerification:true};
@@ -126,9 +178,12 @@ function sheetOpen(dialog){
 async function waitForDismissal(dialog,owner){
   const deadline=Date.now()+15000;
   let closedAt=null;
+  const update=progress('Waiting for popup to close',15000);
   while(true){
     await checkWarnings(owner);
-    if(sheetOpen(dialog))closedAt=null;
+    const open=sheetOpen(dialog);
+    update('open='+open);
+    if(open)closedAt=null;
     else if(closedAt===null)closedAt=Date.now();
     else if(Date.now()-closedAt>=500)return;
     if(Date.now()>=deadline)throw Error('Delete popup did not close. Batch paused on this post. Inspect X before using Recheck.');
@@ -143,10 +198,13 @@ async function clickAndObserve(button,item,owner,dialog=null){
     ?new MutationObserver(()=>{if(!seen)seen=deletionToast();}):null;
   try{
     watcher?.observe(document.body,{childList:true,subtree:true,characterData:true});
+    report(item.kind==='post'?'Clicking final Delete button':'Clicking Undo repost');
     button.click();
+    report('Confirmation click dispatched');
     if(dialog)await waitForDismissal(dialog,owner);
     const result=await observeRemoval(item,owner,false,12000,()=>seen);
     if(dialog&&sheetOpen(dialog))throw Error('Delete popup reopened. Batch paused on this post.');
+    report(result.verified?'Removal verified · '+result.evidence:'No conclusive signal · read-only check needed');
     return {...result,clickSent:true,closed:true};
   }finally{watcher?.disconnect();}
 }
@@ -199,17 +257,35 @@ function menuDiagnostics(article){
     visible:!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'
   }));
 }
+function actionControls(item,c){
+  return item.kind==='repost'?test('unretweet',c.a).filter(e=>outer(e,c.a)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'):postActionMenus(c.a);
+}
 async function waitAction(item,owner,before,ms=8000){
+  const update=progress('Finding '+(item.kind==='post'?'More menu':'repost button'),ms);
   const end=Date.now()+ms;
   let count=0,diagnostics=[];
   do{
     await health(owner);
     const c=target(item,owner,before);
     if(c){
-      const controls=item.kind==='repost'?test('unretweet',c.a).filter(e=>outer(e,c.a)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'):postActionMenus(c.a);
+      const controls=actionControls(item,c);
       count=controls.length;
+      update(`usable=${count} caretsInPost=${test('caret',c.a).length}`);
+      if(count===1){
+        controls[0].scrollIntoView?.({block:'center',inline:'nearest',behavior:'instant'});
+        await sleep(200);
+        await health(owner);
+        // Scrolling can remount a virtualized post. Use the fresh node.
+        const live=target(item,owner,before);
+        const current=live?actionControls(item,live):[];
+        count=current.length;
+        if(count===1&&current[0].isConnected!==false){
+          report('Control ready · replaced after scroll='+String(current[0]!==controls[0]));
+          return {control:current[0]};
+        }
+        update('After scroll · usable='+count);
+      }
       diagnostics=menuDiagnostics(c.a);
-      if(count===1)return {control:controls[0]};
       if(item.kind==='repost'&&count===0&&test('retweet',c.a).filter(e=>outer(e,c.a)).length===1)return {unavailable:`Repost ${item.id} is no longer active; no action taken.`};
     }
     await sleep(250);
@@ -254,6 +330,7 @@ function confirmationState(){
 function waitForSheet(ms,settleMs=0){
   return new Promise((resolve,reject)=>{
     let timer,observer,finished=false,previous=null,readyAt=0;
+    const update=progress('Delete popup',ms);
     let end=Date.now()+ms;
     let extended=false;
     function cleanup(){
@@ -266,6 +343,7 @@ function waitForSheet(ms,settleMs=0){
       try{
         const state=confirmationState();
         const now=Date.now();
+        update(Object.entries(state.diagnostics).map(([key,value])=>key+'='+value).join(' ')+' ready='+!!state.button);
         if(state.button!==previous){
           previous=state.button;
           readyAt=now+settleMs;
@@ -274,6 +352,7 @@ function waitForSheet(ms,settleMs=0){
         }
         if(state.button&&now>=readyAt){
           cleanup();
+          report('Delete popup ready and stable');
           resolve(state);
         }else if(now>=end){
           cleanup();
@@ -306,22 +385,40 @@ async function prepare(item,owner,before){
   prepared=null;
   const c=await waitTarget(item,owner,before);
   if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};
-  if(qs('[role="dialog"],[role="alertdialog"],[role="menu"],[aria-modal="true"],[data-testid="confirmationSheetConfirm"]').length){
+  const overlays=qs('[role="dialog"],[role="alertdialog"],[role="menu"],[aria-modal="true"],[data-testid="confirmationSheetConfirm"]');
+  report(`Before opening menu · visible overlays=${overlays.length} menus=${qs('[role="menu"]').length} sheets=${test('confirmationSheetConfirm').length}`);
+  if(overlays.length){
     throw Error('Close existing menus and dialogs first.');
   }
   const action=await waitAction(item,owner,before);
   if(action.unavailable||action.blocked)return action;
-  await health(owner);
-  requireTarget(item,owner,before);
-  action.control.click();
+  const current=actionControls(item,requireTarget(item,owner,before));
+  if(current.length!==1||current[0].isConnected===false)throw Error('Post control changed before click.');
+  report(item.kind==='post'?'Clicking More menu':'Clicking repost control');
+  current[0].click();
+  report(`Menu click dispatched · expanded=${current[0].getAttribute('aria-expanded')==='true'} · waiting for action`);
+  const update=progress('Menu',12000);
   let dialog=null;
   if(item.kind==='repost'){
-    const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));
+    const control=await waitFor(()=>{
+      const controls=test('unretweetConfirm');
+      update('Undo repost controls='+controls.length);
+      return one(controls,'Undo repost control');
+    });
     if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
   }else{
-    const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));
+    const findDelete=()=>{
+      const items=qs('[role="menuitem"]');
+      const matches=items.filter(e=>/^delete$/i.test(txt(e))&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
+      update(`menus=${qs('[role="menu"]').length} items=${items.length} Delete matches=${matches.length}`);
+      return one(matches,'Delete menu item');
+    };
+    await waitFor(findDelete);
+    await health(owner);
     requireTarget(item,owner,before);
-    del.click();
+    report('Clicking Delete menu item');
+    findDelete().click();
+    report('Delete menu item clicked · waiting for confirmation popup');
     const sheet=await waitForSheet(20000,500);
     if(!sheet.button){await health(owner);return sheetFailure(item,sheet);}
     dialog=sheet.dialog;
@@ -344,6 +441,7 @@ async function commit(nonce){
     if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');
     return clickAndObserve(b,item,owner);
   }
+  report('Rechecking confirmation popup, account and target');
   const settled=await waitForSheet(4000,250);
   await health(owner);
   requireTarget(item,owner,before);
@@ -355,5 +453,39 @@ async function commit(nonce){
   if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');
   return clickAndObserve(state.button,item,owner,state.dialog);
 }
-B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner,8000);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
+B.runtime.onMessage.addListener(m=>{
+  if(!m?.pruner)return;
+  return (async()=>{
+    if(traceToken)return {error:'X tab is already processing another command.'};
+    traceToken=m.traceToken||null;
+    try{
+      report(`Page connected · state=${document.readyState} visibility=${document.visibilityState}`);
+      if(m.expectedId&&!onStatus(m.expectedId))return {documentChanged:true};
+      switch(m.cmd){
+        case 'scan':
+          await health(m.owner);
+          return {rows:scanPage(m.owner,m.reposts)};
+        case 'browseScan':
+          if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};
+          await health(m.owner);
+          if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};
+          return {rows:scanPage(m.owner,m.reposts)};
+        case 'scroll':
+          await health(m.owner);
+          window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));
+          return {};
+        case 'check':
+          await health(m.owner,12000);
+          if(m.expectedId&&!onStatus(m.expectedId))return {documentChanged:true};
+          report('Signed-in account matches');
+          return {};
+        case 'prepare':return await prepare(m.item,m.owner,m.before);
+        case 'commit':return await commit(m.nonce);
+        case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);
+        default:throw Error('Unknown command.');
+      }
+    }catch(e){return {error:String(e.message||e)};}
+    finally{traceToken=null;}
+  })();
+});
 })();

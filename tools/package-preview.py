@@ -19,6 +19,7 @@ required = {
     'manifest.json',
     'dashboard.html',
     'dashboard.js',
+    'trace.js',
     'core.js',
     'page.js',
     'style.css',

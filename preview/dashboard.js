@@ -1,7 +1,12 @@
 'use strict';
 const B=globalThis.browser||globalThis.chrome,P=Pruner,$=x=>document.getElementById(x),sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:false};let cfg={...defaults},rows=[],reviewed=[],selected=new Set(),log=[],hold=null,working=false,stopped=false,page=0,view=[],tabId=null,lastTarget=null,tabOwner=null;
-const status=s=>$('status').textContent=s;const err=e=>status('Stopped: '+(e.message||e));
+const trace=createTrace(B,$);
+const status=s=>{
+  $('status').textContent=s;
+  const countdown=s.match(/^Waiting (\d+)s/);
+  if(!countdown||Number(countdown[1])%10===0||Number(countdown[1])<=3)trace.write(s);
+};const err=e=>status('Stopped: '+(e.message||e));
 const configs=['username','before','reposts','exclusions'];
 function readCfg(){return {username:P.handle($('username').value.trim()),before:$('before').value,reposts:$('reposts').value,exclusions:$('exclusions').value,allPosts:$('allPosts').checked};}
 function readyRows(){return view.filter(r=>r.status==='eligible');}
@@ -36,7 +41,7 @@ function beginRun(){
   renderLog();
 }
 function renderLog(){
-  const budget=P.budget(log);
+  const budget=P.budget(log,Date.now());
   $('budget').textContent=`${budget.remaining} attempts remaining in rolling 24h. ${budget.wait?Math.ceil(budget.wait/1000)+'s until next attempt.':''}`;
   $('hold').textContent=hold?`Active hold since ${clock(hold.at)} · ${hold.reason}`:'';
   $('ack').hidden=!hold;
@@ -65,7 +70,7 @@ function render(){
   $('none').disabled=working||!included;
   $('batchSummary').textContent=allBatch()?`All ${ready.length} ready posts included — no selection needed.`:`${selected.size} of ${ready.length} ready posts individually selected.`;
   $('batchMode').textContent=cfg.allPosts?'All discovered posts: cutoff and thread exclusions ignored.':'Only posts matching the saved cutoff and thread exclusions.';
-  $('run').textContent=`Start batch (up to ${Math.min(5,included,P.budget(log).remaining)})`;
+  $('run').textContent=`Start batch (up to ${Math.min(5,included,P.budget(log,Date.now()).remaining)})`;
   syncScopeControls();
   const type=$('filter').value;
   const list=view.filter(r=>type==='all'||r.status===type).sort((a,b)=>(a.date??0)-(b.date??0));
@@ -123,31 +128,74 @@ async function chosen(allowPrevious=false){
 async function checkHold(){const d=await B.storage.local.get('hold');hold=d.hold||null;if(hold)throw Error(hold.reason);}
 async function message(tab,cmd,extra={}){
   await checkHold();
-  const request={pruner:true,cmd,...extra};
-  let response;
-  try{response=await B.tabs.sendMessage(tab,request);}
-  catch(e){
-    // Never replay a commit, even if the content script disconnected.
-    if(cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
-    if(!['scan','check','browseScan','verifyRemoval'].includes(cmd))throw Error('X tab navigated or disconnected.');
-    await B.scripting.executeScript({target:{tabId:tab},files:['page.js']});
-    response=await B.tabs.sendMessage(tab,request);
-  }
-  if(!response&&cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
-  if(!response||response.error)throw Error(response?.error||'Missing X tab response.');
-  return response;
+  const token=trace.beginRequest(tab,cmd);
+  const request={pruner:true,cmd,...extra,traceToken:token};
+  const begin=Date.now();
+  const readOnly=['scan','check','browseScan','verifyRemoval'].includes(cmd);
+  try{
+    let response;
+    const retries=readOnly&&extra.expectedId?8:2;
+    for(let attempt=0;attempt<=retries;attempt++){
+      if(stopped&&cmd!=='commit')throw Error('Stopped by user.');
+      try{
+        response=await B.tabs.sendMessage(tab,request);
+        if(response?.documentChanged&&readOnly){
+          trace.write('Outgoing document still attached · waiting for requested post');
+          response=null;
+          await sleep(600);
+        }else if(response||!readOnly)break;
+      }catch(e){
+        trace.write(`Tab ${tab} · ${cmd} delivery failed · ${e.message}`);
+        if(cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
+        if(!readOnly)throw Error('X tab navigated or disconnected.');
+      }
+      if(attempt===retries||Date.now()-begin>15000)break;
+      // A navigation may still be replacing the outgoing document. Reconnect
+      // only for read-only commands. Never replay a menu or confirmation click.
+      trace.write(`Tab ${tab} · loading page.js · connection attempt ${attempt+1}/${retries}`);
+      if(attempt)await sleep(Math.min(1500,attempt*400));
+      await checkHold();
+      try{
+        const frames=await B.scripting.executeScript({target:{tabId:tab},files:['page.js'],injectImmediately:true});
+        if(frames?.[0]?.error)throw Error(frames[0].error.message||'Content script initialization failed.');
+      }catch(e){
+        trace.write('Script injection failed · '+e.message);
+        if(attempt+1===retries)throw e;
+        await sleep(400);
+      }
+    }
+    if(!response&&cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
+    if(!response||response.error)throw Error(response?.error||'Missing X tab response.');
+    const outcome=response.blocked?'blocked':response.unavailable?'unavailable':response.needsVerification?'verification needed':response.present?'still present':'ok';
+    trace.write(`Tab ${tab} · ${cmd} returned ${outcome} in ${((Date.now()-begin)/1000).toFixed(2)}s`);
+    return response;
+  }finally{trace.endRequest(token);}
 }
-async function openStatus(tab,url){
+async function openStatus(tab,url,foreground=false){
   const id=P.statusId(url);
   const current=await B.tabs.get(tab);
-  if(!P.sameStatusPage(current.url,id))await B.tabs.update(tab,{url});
+  const navigate=!P.sameStatusPage(current.url,id);
+  trace.write(`Tab ${tab} · ${navigate?'navigating to post':'already on target URL'} · active=${!!current.active}`);
+  if(navigate||(foreground&&!current.active)){
+    await B.tabs.update(tab,{...(navigate?{url}:{}),...(foreground?{active:true}:{})});
+  }
+  if(foreground&&!current.active)await B.windows.update(current.windowId,{focused:true});
   const deadline=Date.now()+25000;
+  let last='',nextReport=0;
   while(Date.now()<deadline){
     if(stopped)throw Error('Stopped by user.');
     await checkHold();
     const t=await B.tabs.get(tab);
-    if(t.status==='complete'&&P.sameStatusPage(t.url,id)){
-      await sleep(500);
+    const exact=P.sameStatusPage(t.url,id);
+    const state=`status=${t.status} active=${!!t.active} discarded=${!!t.discarded} exactURL=${exact}`;
+    if(last!==state||Date.now()>=nextReport){
+      trace.write(`Tab ${tab} · ${state}`);
+      last=state;nextReport=Date.now()+3000;
+    }
+    // Don't block on unrelated images or video. The content script independently
+    // checks its own location, signed-in profile and the exact article.
+    if(exact){
+      if(t.status!=='complete')await sleep(350);
       return;
     }
     await sleep(300);
@@ -156,7 +204,7 @@ async function openStatus(tab,url){
 }
 async function nav(tab,url){
   lastTarget={owner:cfg.username,tabId:tab,id:P.statusId(url)};
-  await openStatus(tab,url);
+  await openStatus(tab,url,true);
 }
 // Old builds persisted ordinary page errors in the same field as HTTP holds.
 function pageError(reason){
@@ -179,24 +227,29 @@ async function stopHold(reason){
 }
 async function task(fn,{stateful=true}={}){
   if(working)return;working=true;stopped=false;
+  const operation=fn===run?'batch':fn===recheck?'recheck':fn===browseCollect?'browse':fn===scanOne||fn===scanMany?'scan':null;
+  if(operation)trace.start(operation);
   if(fn===run||fn===recheck)beginRun();
-  const controls=[...document.querySelectorAll('input,textarea,select,button')].filter(e=>!['stop','stop2'].includes(e.id));
+  const controls=[...document.querySelectorAll('input,textarea,select,button')].filter(e=>!['stop','stop2','copyTrace','popTrace'].includes(e.id));
   controls.forEach(e=>e.disabled=true);
   try{
     const execute=async()=>{
       if(stateful){
+        trace.write('Lock acquired · checking saved configuration and inventory');
         const latest=await B.storage.local.get(['cfg','rows','reviewed','log','hold']);
         if(JSON.stringify({...defaults,...latest.cfg})!==JSON.stringify(cfg)||JSON.stringify(latest.rows||[])!==JSON.stringify(rows)||JSON.stringify(latest.reviewed||[])!==JSON.stringify(reviewed))throw Error('Another dashboard changed the inventory. Reload this dashboard.');
         log=latest.log||[];hold=latest.hold||null;
       }
       if(stateful)await clearOldPageError();
+      trace.write('Inventory checked · '+rows.length+' records');
       await fn();
     };
     if(!stateful)await execute(); // Read-only detection and focus/create navigation never mutate an existing X page.
     else if(navigator.locks)await navigator.locks.request('x-pruner-exclusive',{ifAvailable:true},async lock=>{if(!lock)throw Error('Another extension dashboard is busy.');await execute();});
     else throw Error('Web Locks unavailable; cannot safely coordinate extension windows.');
-  }catch(e){err(e);}finally{working=false;controls.forEach(e=>e.disabled=false);render();}
+  }catch(e){err(e);}finally{if(operation)trace.finish();working=false;controls.forEach(e=>e.disabled=false);render();}
 }
+const scanOne=()=>scan(false),scanMany=()=>scan(true);
 async function scan(more){await save();const tab=await chosen();tabId=tab;await markActive(tab);try{for(let i=0;i<(more?10:1)&&!stopped;i++){const result=await message(tab,'scan',{owner:cfg.username,reposts:cfg.reposts});rows=P.mergeRows(rows,result.rows);await persist();status(`Discovered ${rows.length} unique records · screen ${i+1}/${more?10:1}`);if(more&&i<9&&!stopped){await message(tab,'scroll',{owner:cfg.username});await sleep(2000);}}}catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');}render();}
 async function browseCollect(){
   await save();const tab=await chosen();tabId=tab;await markActive(tab);
@@ -234,9 +287,10 @@ async function readFreshStatus(source,item){
     await B.storage.local.set({activePrune:{tabId:source,verifyTabId:probe.id,started:Date.now()}});
     await checkHold();
     if(stopped)throw Error('Stopped by user.');
+    trace.write('Read-only verification in background tab '+probe.id);
     await openStatus(probe.id,postURL(item));
     if(stopped)throw Error('Stopped by user.');
-    const result=await message(probe.id,'verifyRemoval',{item,owner:cfg.username});
+    const result=await message(probe.id,'verifyRemoval',{item,owner:cfg.username,expectedId:item.id});
     await checkHold();
     return result;
   }finally{
@@ -310,11 +364,15 @@ function showBlocked(result){
 async function foregroundPost(tab,item){
   const current=await B.tabs.get(tab);
   if(!P.sameStatusPage(current.url,item.id))throw Error('The X tab changed before the menu opened.');
-  if(!current.active)await B.tabs.update(tab,{active:true});
-  await B.windows.update(current.windowId,{focused:true});
+  if(!current.active){
+    trace.write('Tab inactive · bringing it forward');
+    await B.tabs.update(tab,{active:true});
+    await B.windows.update(current.windowId,{focused:true});
+  }
 }
 async function executeRemoval(tab,item,nonce){
   const entry={key:item.key,id:item.id,kind:item.kind,owner:cfg.username,at:Date.now(),state:'pending',runId};
+  trace.write('Popup ready · saving pending attempt before final click');
   log.push(entry);
   await B.storage.local.set({log});
   renderLog();
@@ -334,6 +392,7 @@ async function executeRemoval(tab,item,nonce){
     }
     if(result.needsVerification)result=await verification(tab,item);
     await saveOutcome(entry,result);
+    trace.write('Result · '+entry.state+' · '+entry.note);
     selected.delete(item.key);
     return entry;
   }catch(e){
@@ -351,7 +410,7 @@ async function run(){
   if(JSON.stringify({...defaults,...data.cfg})!==JSON.stringify(cfg)||JSON.stringify(data.rows||[])!==JSON.stringify(rows)||JSON.stringify(data.reviewed||[])!==JSON.stringify(reviewed))throw Error('Inventory changed in another dashboard; reload this page.');
   log=data.log||[];hold=data.hold||null;
   await checkHold();
-  if(P.budget(log).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
+  if(P.budget(log,Date.now()).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
   const done=excludedAttempts();
   const available=P.classify(rows,cfg,reviewed).filter(r=>r.status==='eligible'&&!done.has(r.key));
   if(!available.length)throw Error('No remaining posts are ready to delete. Check the protected/review/attempted counts or discover more posts.');
@@ -360,24 +419,28 @@ async function run(){
   const retry=r=>latest.get(r.key)?.state==='requeued';
   const plan=available.filter(r=>useAll||selected.has(r.key)).sort((a,b)=>Number(retry(b))-Number(retry(a)));
   if(!plan.length)throw Error(`${available.length} posts are ready. Click Select all or choose All ready posts as the batch scope.`);
-  if(!P.budget(log).remaining)throw Error('Rolling 24-hour attempt limit reached.');
+  if(!P.budget(log,Date.now()).remaining)throw Error('Rolling 24-hour attempt limit reached.');
   const before=cfg.allPosts?null:P.cutoff(cfg.before),each=$('each').checked;
-  const count=Math.min(5,plan.length,P.budget(log).remaining);
+  const count=Math.min(5,plan.length,P.budget(log,Date.now()).remaining);
   const scope=cfg.allPosts?'All dates and threads (previous exclusions ignored).':'Saved cutoff and thread exclusions apply to authored posts.';
   const repostNote=!cfg.allPosts&&plan.some(r=>r.kind==='repost')?'\nReposts included regardless of date.':'';
   const retryIds=plan.slice(0,count).filter(retry).map(r=>r.id);
   const retryNote=retryIds.length?'\nIncludes requeued IDs '+retryIds.join(', '):'';
+  trace.write(`Plan · ${plan.length} queued · up to ${count} attempts · ${cfg.allPosts?'all dates':'filtered'} · waiting for batch approval`);
   if(!confirm(`Permanently remove up to ${count} of ${plan.length} ${useAll?'ready':'selected'} items from @${cfg.username}?\n${scope}${repostNote}${retryNote}`)){status('Batch cancelled. Nothing deleted.');return;}
+  trace.write('Approved · locating X tab');
   const tab=await chosen(true);
+  trace.write('Selected X tab '+tab);
   await markActive(tab);
   let attempts=0;
   try{
     for(const item of plan){
       if(attempts>=count||stopped)break;
       await checkHold();
-      const budget=P.budget(log);
+      const budget=P.budget(log,Date.now());
       if(!budget.remaining)break;
       if(budget.pending)throw Error('An earlier attempt needs a recheck.');
+      trace.write(`Budget · ${budget.remaining} remaining · pause ${Math.ceil(budget.wait/1000)}s`);
       const end=Date.now()+budget.wait;
       while(!stopped&&Date.now()<end){
         status(`Waiting ${Math.ceil((end-Date.now())/1000)}s · ${attempts}/${count} attempted`);
@@ -387,9 +450,11 @@ async function run(){
       if(stopped)break;
       status(`Opening ${item.kind} ${item.id} · ${attempts+1}/${count}`);
       await nav(tab,postURL(item));
-      await message(tab,'check',{owner:cfg.username});
+      await message(tab,'check',{owner:cfg.username,expectedId:item.id});
+      if(each)trace.write('Waiting for individual post approval');
       if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`))break;
       if(stopped)break;
+      trace.write('Account verified · checking foreground tab');
       await foregroundPost(tab,item);
       if(stopped)break;
       status(`Opening the menu and waiting for confirmation · ${item.id}`);
@@ -432,7 +497,7 @@ function openView(kind){return task(async()=>{
   status('X opened. Wait for results, then return to this dashboard and scan.');
 },{stateful:false});}
 $('recheck').onclick=()=>task(recheck);
-$('save').onclick=()=>task(save);$('refresh').onclick=()=>task(refresh,{stateful:false});$('openSearch').onclick=()=>openView('search');$('openProfile').onclick=()=>openView('profile');$('scan').onclick=()=>task(()=>scan(false));$('scanMore').onclick=()=>task(()=>scan(true));$('browse').onclick=()=>task(browseCollect);$('import').onclick=()=>task(importArchive);$('stop').onclick=$('stop2').onclick=()=>{stopped=true;status('Stop requested. An in-flight action may finish.');};$('all').onclick=()=>{selected=new Set(readyRows().map(r=>r.key));$('batchScope').value='all';render();};$('none').onclick=()=>{selected.clear();$('batchScope').value='selected';render();};$('batchScope').onchange=()=>{render();};$('allPosts').onchange=syncScopeControls;$('filter').onchange=()=>{page=0;render();};$('prev').onclick=()=>{page--;render();};$('next').onclick=()=>{page++;render();};$('run').onclick=()=>task(run);$('export').onclick=()=>{const blob=new Blob([JSON.stringify({config:cfg,inventory:view,batchScope:allBatch()?'all':'selected',selected:allBatch()?readyRows().map(r=>r.key):[...selected]},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='x-pruner-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};$('ack').onclick=()=>task(async()=>{if(!confirm('Have you manually checked X and confirmed there are no account restrictions or challenges?'))return;await B.storage.local.remove('hold');hold=null;render();status('Local hold acknowledged.');});$('resolve').onclick=()=>task(async()=>{if(!confirm('Have you individually inspected every uncertain post? They will never be retried automatically.'))return;const d=await B.storage.local.get('log');log=d.log||[];for(const l of log)if(unresolved(l)){l.state='reviewed-no-retry';l.dismissed=true;}await B.storage.local.set({log});render();});$('clear').onclick=()=>task(async()=>{if(!confirm('Clear all discovered posts and manual thread reviews? Attempt history and hold remain.'))return;rows=[];reviewed=[];selected.clear();await persist();render();});
+$('save').onclick=()=>task(save);$('refresh').onclick=()=>task(refresh,{stateful:false});$('openSearch').onclick=()=>openView('search');$('openProfile').onclick=()=>openView('profile');$('scan').onclick=()=>task(scanOne);$('scanMore').onclick=()=>task(scanMany);$('browse').onclick=()=>task(browseCollect);$('import').onclick=()=>task(importArchive);$('stop').onclick=$('stop2').onclick=()=>{stopped=true;status('Stop requested. An in-flight action may finish.');};$('all').onclick=()=>{selected=new Set(readyRows().map(r=>r.key));$('batchScope').value='all';render();};$('none').onclick=()=>{selected.clear();$('batchScope').value='selected';render();};$('batchScope').onchange=()=>{render();};$('allPosts').onchange=syncScopeControls;$('filter').onchange=()=>{page=0;render();};$('prev').onclick=()=>{page--;render();};$('next').onclick=()=>{page++;render();};$('run').onclick=()=>task(run);$('export').onclick=()=>{const blob=new Blob([JSON.stringify({config:cfg,inventory:view,batchScope:allBatch()?'all':'selected',selected:allBatch()?readyRows().map(r=>r.key):[...selected]},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='x-pruner-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};$('ack').onclick=()=>task(async()=>{if(!confirm('Have you manually checked X and confirmed there are no account restrictions or challenges?'))return;await B.storage.local.remove('hold');hold=null;render();status('Local hold acknowledged.');});$('resolve').onclick=()=>task(async()=>{if(!confirm('Have you individually inspected every uncertain post? They will never be retried automatically.'))return;const d=await B.storage.local.get('log');log=d.log||[];for(const l of log)if(unresolved(l)){l.state='reviewed-no-retry';l.dismissed=true;}await B.storage.local.set({log});render();});$('clear').onclick=()=>task(async()=>{if(!confirm('Clear all discovered posts and manual thread reviews? Attempt history and hold remain.'))return;rows=[];reviewed=[];selected.clear();await persist();render();});
 B.storage.onChanged.addListener((changes,area)=>{if(area==='local'&&changes.hold){hold=changes.hold.newValue||null;if(hold&&working){stopped=true;status('Safety hold: '+hold.reason);}}});
 let refreshTimer;
 function scheduleRefresh(){clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>{if(!working)refresh().catch(err);},150);}

@@ -4,7 +4,7 @@ const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
 const P=require('../preview/core.js');
-const script=fs.readFileSync(path.join(__dirname,'../preview/dashboard.js'),'utf8');
+const script=['trace.js','dashboard.js'].map(name=>fs.readFileSync(path.join(__dirname,'../preview',name),'utf8')).join('\n');
 async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalMock=null}={}){
   const elements=new Map();
   const makeElement=()=>({value:'',checked:false,textContent:'',disabled:false,children:[],handlers:{},
@@ -19,7 +19,9 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const calls=[];
   let nextId=9999;
   const tabs=initialTabs.map(x=>({...x}));
+  let progress,tick;
   const B={
+    runtime:{getManifest:()=>({version:'1.2.7'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -32,10 +34,10 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const prompts=[];
   let now=Date.now();
   class Clock extends Date{static now(){return now;}}
-  const context=vm.createContext({Date:Clock,browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?((fn,ms=0)=>{now+=ms;fn();return 1;}):setTimeout,clearTimeout,console});
+  const context=vm.createContext({Date:Clock,setInterval:fn=>{tick=fn;return 1;},clearInterval:()=>{tick=null;},browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?((fn,ms=0)=>{now+=ms;fn();return 1;}):setTimeout,clearTimeout,console});
   vm.runInContext(script,context);
   await new Promise(resolve=>setImmediate(resolve));
-  return {el,calls,tabs,context,prompts};
+  return {el,calls,tabs,context,prompts,progress,advance(ms){now+=ms;tick?.();}};
 }
 test('Open own profile focuses an exact existing profile before cutoff is configured',async()=>{
   const tabs=Array.from({length:300},(_,i)=>({id:i+1,url:'https://x.com/other'+i,windowId:1}));
@@ -316,4 +318,63 @@ test('confirmation timeout leaves the post queued and reports raw and visible co
     assert.equal(h.calls.filter(c=>c[2]==='prepare').length,1);
     assert.equal(h.calls.filter(c=>c[2]==='verifyRemoval').length,0);
   }
+});
+
+test('live progress reaches dashboard before prepare returns, even if media never finishes loading',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1,{text:'personal text'})]};
+  let token,release,expected;
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:m=>{
+    if(m.cmd==='check'){expected=m.expectedId;return {};}
+    if(m.cmd==='prepare'){
+      token=m.traceToken;
+      return new Promise(resolve=>{release=resolve;});
+    }
+    throw Error('Unexpected command');
+  }});
+  const get=h.context.browser.tabs.get;
+  h.context.browser.tabs.get=async id=>({...await get(id),status:'loading'});
+  const pending=h.el('run').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(expected,'10001');
+  assert.ok(token);
+  assert.equal(h.tabs[0].active,true);
+  const event={type:'pruner-progress',token,detail:'Clicking More menu'};
+  const sender={tab:{id:ownTab.id},frameId:0};
+  h.progress({...event,detail:'wrong tab'},{...sender,tab:{id:99}});
+  h.progress({...event,detail:'wrong frame'},{...sender,frameId:1});
+  h.progress({...event,detail:'wrong token',token:'other'},sender);
+  h.progress(event,sender);
+  h.advance(12500);
+  assert.match(h.el('liveStep').textContent,/Clicking More menu · 12s since last event · still waiting/);
+  let copied;
+  h.context.navigator.clipboard={writeText:async value=>{copied=value;}};
+  await h.el('copyTrace').onclick();
+  assert.match(copied,/status=loading/);
+  assert.match(copied,/\[X \/ prepare\] Clicking More menu/);
+  assert.doesNotMatch(copied,/wrong|personal text|10001|alice/);
+  release({blocked:'Menu unavailable'});
+  await pending;
+  h.progress({...event,detail:'stale message'},sender);
+  assert.doesNotMatch(h.el('liveLog').textContent,/stale message/);
+  assert.match(h.el('liveLog').textContent,/Menu unavailable/);
+  await h.el('run').onclick();
+  assert.doesNotMatch(h.el('liveLog').textContent,/Menu unavailable/);
+});
+test('reconnects on outgoing document and does not replay a disconnected prepare',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  let checks=0,injections=0;
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:m=>{
+    if(m.cmd==='check')return ++checks===1?{documentChanged:true}:{};
+    throw Error('Tab disconnected');
+  }});
+  h.context.browser.scripting={executeScript:async options=>{
+    injections++;assert.ok(options.injectImmediately);
+    return [{}];
+  }};
+  await h.el('run').onclick();
+  assert.equal(injections,1);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','check','prepare']);
+  assert.match(h.el('liveLog').textContent,/Outgoing document/);
+  assert.match(h.el('liveLog').textContent,/prepare delivery failed/);
+  assert.equal(saved.log?.length||0,0);
 });

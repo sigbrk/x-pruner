@@ -36,10 +36,16 @@ The dashboard is an extension tab; `core.js` plans locally from saved configurat
 
 ## Validation / limitations
 
-- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 54 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
+- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 60 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
 - `python3 tests/test-page.py` — 11 offline simulated X DOM checks in Chromium using synthetic pages with no external navigation. For this optional test, install Python Playwright and run `python3 -m playwright install chromium`; alternatively set `CHROMIUM_PATH` to an installed Chromium executable. They are not required for installing or using the add-on.
 - The live X UI and actual Firefox installation have not been tested in this environment. X selectors may change. If the script stops, do not weaken safety checks merely to make it continue. The browser fixture tests are not evidence of live compatibility, completeness, or account safety.
 - No permanent signing, no automatic thread reconstruction from live conversation pages, no guarantee of discovering all historical reposts/posts. A live repost timestamp cannot be independently verified, hence the skip/all modes only.
+
+## Version 1.2.7
+
+In section 4, choose **Live log → Pop out** before **Start batch** to watch alongside X. Keep the dashboard open. **Copy log** works during a wait. The log shows UTC timestamps, elapsed time, tab loading and connection attempts, account and article matches, menu controls, popup readiness, confirmation, dismissal and verification. During a stall, check the most recent step and time since the last event. The trace keeps up to 600 lines in memory and resets for each new batch, recheck or scan. It masks URLs, @handles and post IDs. The saved attempt history is separate.
+
+The extension activates the X tab during navigation and starts checking the requested page while media loads. It can match a post by its own analytics link when the timestamp link is absent. It reacquires the control after scrolling and checks the exact ID and author again. Only read-only commands reconnect automatically. A failed menu or confirmation stops the batch on that post.
 
 ## Version 1.2.6
 
