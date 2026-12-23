@@ -3,13 +3,13 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
-const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare,observeRemoval};})();');
+const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare,observeRemoval,waitAction,postActionMenus};})();');
 const old=Date.parse('2021-01-01T00:00:00Z');
 const snowflake=String((BigInt(old)-1288834974657n)<<22n);
-function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null}={}){
+function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null,buttons=[],cellButtons=[],quoteButtons=[],cellTestId="cellInnerDiv",otherArticle=false}={}){
   const node=(tag,attrs={},children=[])=>{
     const n={tagName:tag,attrs,children,parent:null,href:attrs.href,textContent:attrs.text||'',getClientRects:()=>[1],getAttribute:k=>attrs[k]??null,contains:e=>e===n||children.some(c=>c.contains(e))};
-    children.forEach(c=>c.parent=n);
+    children.forEach(c=>{c.parent=n;c.parentElement=n;});
     const matches=(e,sel)=>sel.split(',').some(raw=>{
       const s=raw.trim();
       const split=s.lastIndexOf(' ');if(split>=0){const left=s.slice(0,split),right=s.slice(split+1);if(!matches(e,right))return false;for(let p=e.parent;p;p=p.parent)if(matches(p,left))return true;return false;}
@@ -24,12 +24,14 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const profile=node('A',{'data-testid':'AppTabBar_Profile_Link',href:'https://x.com/alice'});
   const name=node('DIV',{'data-testid':'User-Name'},[a('/'+author),...(headerId?[a('/'+author+'/status/'+headerId,[node('TIME',{datetime:headerDate})])]:[])]);
   const link=a('/'+author+'/status/'+id);
-  const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link]);
+  const makeButtons=specs=>specs.map(attrs=>node('BUTTON',attrs));
+  const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link,...makeButtons(buttons),...(quoteButtons.length?[node('DIV',{'role':'link'},makeButtons(quoteButtons))]:[])]);
+  const cell=node('DIV',{'data-testid':cellTestId},[article,...makeButtons(cellButtons),...(otherArticle?[node('ARTICLE',{},[])]:[])]);
   let visible=!missing&&!delay;
   const toastNode=toast?node('DIV',{'data-testid':'toast',text:toast}):null;
   const noticeNode=notice?node('SPAN',{text:notice}):null;
   const quoteNode=quotedNotice?node('ARTICLE',{},[node('SPAN',{text:quotedNotice})]):null;
-  const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[article]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[])]).querySelectorAll(sel)};
+  const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[])]).querySelectorAll(sel)};
   let clock=old;
   class FakeDate extends Date{static now(){return clock;}}
   const context=vm.createContext({document,location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(){}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
@@ -74,4 +76,28 @@ test('fresh verification requires an explicit unavailable state outside quoted p
 test('verification still stops on an account warning or existing hold',async()=>{
   const {lookup,item}=fixture({missing:true,toast:'Your post was deleted.',hold:{reason:'HTTP 429'}});
   await assert.rejects(()=>lookup.observeRemoval(item,'alice',false,500),/HTTP 429/);
+});
+
+test('action menu lookup uses real button labels as well as the previous caret selector',async()=>{
+  for(const options of [
+    {buttons:[{'data-testid':'caret'}]},
+    {buttons:[{'aria-label':'More'}]},
+    {buttons:[{'aria-label':'More options'},{'aria-label':'Share post'}]},
+    {cellButtons:[{'aria-label':'More'}]},
+    {cellTestId:'detailWrapper',cellButtons:[{'aria-label':'More','data-testid':'caret'}]},
+    {buttons:[{'aria-haspopup':'menu'}]},
+    {buttons:[{'aria-label':'More'}],quoteButtons:[{'data-testid':'caret'}]}
+  ]){
+    const {lookup,item}=fixture(options);
+    assert.ok((await lookup.waitAction(item,'alice',null,500)).control);
+  }
+});
+test('missing or ambiguous action controls block the batch, without skipping or clicking',async()=>{
+  for(const options of [{},{buttons:[{'aria-label':'More'},{'aria-label':'More actions'}]},{quoteButtons:[{'data-testid':'caret'}]},{otherArticle:true,cellButtons:[{'data-testid':'caret'}]}]){
+    const {lookup,item}=fixture(options);
+    const result=await lookup.prepare(item,'alice',null);
+    assert.match(result.blocked,/selector matched [02] controls/);
+    assert.equal(result.unavailable,undefined);
+    assert.ok(Array.isArray(result.diagnostics));
+  }
 });

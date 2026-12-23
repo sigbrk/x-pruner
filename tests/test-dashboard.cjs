@@ -130,3 +130,31 @@ test('after a missing success toast the dashboard checks the exact URL without a
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit','verifyRemoval']);
   assert.equal(saved.hold,undefined);
 });
+
+test('menu selector failure stops with diagnostics without a hold or skipping the post',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],hold:{at:Date.now(),reason:'Expected exactly one post action menu; found 0.'}};
+  const h=await setup([{...ownTab,active:true}],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {blocked:'Post action menu selector mismatch',diagnostics:[{label:'More'}]};
+    throw Error('Unexpected '+cmd);
+  }});
+  await h.el('run').onclick();
+  assert.equal(saved.hold,undefined);assert.equal(saved.log,undefined);
+  assert.match(h.el('status').textContent,/Stopped: Post action menu selector mismatch/);
+  assert.match(h.el('counts').textContent,/2 ready to delete/);
+  assert.match(h.el('selectorDetails').textContent,/More/);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare']);
+});
+
+test('inactive X tab gets one foreground selector retry without skipping or repeating deletion',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};let prepared=0;
+  const h=await setup([{...ownTab,active:false}],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare'){prepared++;return prepared===1?{blocked:'menu missing',diagnostics:[]}:{nonce:'n'};}
+    if(cmd==='commit')return {verified:true};
+    throw Error('Unexpected '+cmd);
+  }});
+  await h.el('run').onclick();
+  assert.equal(saved.log.length,1);assert.equal(saved.log[0].state,'confirmed');
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','prepare','commit']);
+});

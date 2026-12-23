@@ -81,11 +81,77 @@ async function observeRemoval(item,owner,fresh=false,ms=12000){
   if(target(item,owner,null))throw Error(`Could not verify ${item.id}: ${item.kind==='repost'?'repost still active or state unclear':'post still present'}. No automatic retry.`);
   throw Error(`Could not verify ${item.id}: no explicit deletion/unavailable notice. No automatic retry.`);
 }
+// The actual X button uses data-testid="caret" and aria-label="More".
+function postScopes(article){
+  const scopes=[article];
+  // Detail views can place the control beside article. Only walk a few ancestors
+  // while they contain this exact article and no other article.
+  for(let p=article.parentElement,depth=0;p&&depth<8;depth++,p=p.parentElement){
+    if(['BODY','HTML','MAIN'].includes(p.tagName)||p.getAttribute('data-testid')==='primaryColumn'||p.querySelectorAll('article').length!==1)break;
+    scopes.push(p);
+    if(p.getAttribute('data-testid')==='cellInnerDiv')break;
+  }
+  return scopes;
+}
+function belongsToPost(e,article){
+  if(article.contains(e))return outer(e,article);
+  return !e.closest('article,[data-testid="quoteTweet"],[data-testid="card.wrapper"],[data-testid="tweetText"],[role="link"]:not(a)');
+}
+function postActionMenus(article){
+  const enabled=e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true';
+  const valid=e=>belongsToPost(e,article)&&enabled(e);
+  const scopes=postScopes(article);
+  // Prefer the actual test ID in every safe scope before accessible-name fallbacks.
+  for(const root of scopes){
+    const byId=qs('button[data-testid="caret"],[role="button"][data-testid="caret"]',root).filter(valid);
+    if(byId.length)return byId;
+  }
+  for(const root of scopes){
+    const buttons=qs('button,[role="button"]',root).filter(valid);
+    const named=buttons.filter(e=>/^(?:more|more options|more actions|post options|tweet options)(?:[. …]*| for (?:this )?(?:post|tweet))$/i.test((e.getAttribute('aria-label')||e.getAttribute('title')||'').trim()));
+    if(named.length)return named;
+  }
+  for(const root of scopes){
+    const controls=qs('button,[role="button"]',root).filter(e=>valid(e)&&e.getAttribute('aria-haspopup')==='menu'&&!e.getAttribute('aria-label')&&!e.getAttribute('title'));
+    if(controls.length)return controls;
+  }
+  return [];
+}
+function menuDiagnostics(article){
+  if(!article)return [];
+  const scopes=postScopes(article),root=scopes.at(-1);
+  return Array.from(root.querySelectorAll('button,[role="button"],[aria-haspopup],[data-testid="caret"]')).filter(e=>belongsToPost(e,article)).slice(0,50).map(e=>({
+    scope:article.contains(e)?'post':'wrapper',
+    tag:e.tagName,
+    testid:e.getAttribute('data-testid'),
+    label:e.getAttribute('aria-label')?.slice(0,120)||null,
+    title:e.getAttribute('title')?.slice(0,120)||null,
+    haspopup:e.getAttribute('aria-haspopup'),
+    visible:!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'
+  }));
+}
+async function waitAction(item,owner,before,ms=8000){
+  const end=Date.now()+ms;
+  let count=0,diagnostics=[];
+  do{
+    await health(owner);
+    const c=target(item,owner,before);
+    if(c){
+      const controls=item.kind==='repost'?test('unretweet',c.a).filter(e=>outer(e,c.a)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'):postActionMenus(c.a);
+      count=controls.length;
+      diagnostics=menuDiagnostics(c.a);
+      if(count===1)return {control:controls[0]};
+      if(item.kind==='repost'&&count===0&&test('retweet',c.a).filter(e=>outer(e,c.a)).length===1)return {unavailable:`Repost ${item.id} is no longer active; no action taken.`};
+    }
+    await sleep(250);
+  }while(Date.now()<end);
+  return {blocked:`Post ${item.id}: ${item.kind==='repost'?'undo repost':'action menu'} selector matched ${count} controls. No deletion attempted; see selector diagnostics.`,diagnostics};
+}
 let prepared=null;
-async function prepare(item,owner,before){prepared=null;const c=await waitTarget(item,owner,before);if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');if(item.kind==='repost'){
-  one(test('unretweet',c.a),'existing repost button').click();const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
+async function prepare(item,owner,before){prepared=null;const c=await waitTarget(item,owner,before);if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');const action=await waitAction(item,owner,before);if(action.unavailable||action.blocked)return action;await health(owner);if(item.kind==='repost'){
+  action.control.click();const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
 }else{
-  one(test('caret',c.a),'post action menu').click();const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));del.click();await waitFor(()=>one(test('confirmationSheetConfirm'),'delete confirmation'));
+  action.control.click();const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));del.click();await waitFor(()=>one(test('confirmationSheetConfirm'),'delete confirmation'));
 }await health(owner);const nonce=crypto.randomUUID();prepared={nonce,item,owner,before};return {nonce};}
 async function commit(nonce){const p=prepared;prepared=null;if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');const {item,owner,before}=p;await health(owner);const c=requireTarget(item,owner,before);
 if(item.kind==='repost'){
