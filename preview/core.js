@@ -44,9 +44,9 @@ function archiveRows(data,owner){return data.map(r=>{
   return {key:repost?'r:'+(original||wrapper):'p:'+wrapper,id:repost?original:wrapper,wrapper,kind:repost?'repost':'post',date:Number.isFinite(date)?date:null,owner:handle(owner),author:repost?null:handle(owner),parent,conv,replyHint,text,archive:true,live:false};
 }).filter(Boolean);}
 function mergeRows(old,rows){const m=new Map(old.map(r=>[r.key,r]));for(const r of rows){const o=m.get(r.key);if(!o){m.set(r.key,r);continue;}if(o.owner!==r.owner)throw Error('Inventory contains a different account. Reset first.');const a=r.archive?r:o.archive?o:null;const l=r.live?r:o.live?o:null;const newer=o.kind==='repost'&&o.archive&&r.archive&&Number(o.date)>Number(r.date)?o:a; m.set(r.key,{...o,...r,...(newer?.archive?{wrapper:newer.wrapper,parent:newer.parent,conv:newer.conv,replyHint:newer.replyHint,date:newer.date,archive:true}:{}),...(l?{live:true,author:l.author||r.author||o.author,text:l.text||r.text||o.text,liveDate:l.liveDate??l.date}:{} )});}return [...m.values()];}
-function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Enter your X handle.');const before=cutoff(cfg.before), ex=exclusionIds(cfg.exclusions), yes=new Set(reviewed);
+function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Enter your X handle.');const all=cfg.allPosts===true, before=all?null:cutoff(cfg.before), ex=all?[]:exclusionIds(cfg.exclusions), yes=new Set(reviewed);
   const graph=new Map(), own=new Map();function join(a,b){if(!a||!b)return;if(!graph.has(a))graph.set(a,new Set());if(!graph.has(b))graph.set(b,new Set());graph.get(a).add(b);graph.get(b).add(a);}
-  for(const r of rows){if(r.kind==='post'&&r.archive){own.set(r.id,r);join(r.id,r.parent);join(r.id,r.conv);}if(r.kind==='repost'&&r.wrapper&&r.id)join(r.wrapper,r.id);}
+  if(ex.length)for(const r of rows){if(r.kind==='post'&&r.archive){own.set(r.id,r);join(r.id,r.parent);join(r.id,r.conv);}if(r.kind==='repost'&&r.wrapper&&r.id)join(r.wrapper,r.id);}
   const protectedIds=new Set(ex), todo=[...ex];while(todo.length){for(const n of graph.get(todo.pop())||[]){if(!protectedIds.has(n)){protectedIds.add(n);todo.push(n);}}}
   // Archive reply chain is complete only if each parent is known, or an explicit
   // conversation root is present. Live-only posts need individual thread review.
@@ -55,8 +55,8 @@ function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[
   return rows.map(r=>{let status='eligible',reason='';if(r.owner!==owner){status='keep';reason='Different account';}
     else if([r.id,r.wrapper,r.parent,r.conv].some(x=>x&&protectedIds.has(x))){status='keep';reason='Excluded thread';}
     else if(r.kind==='repost'&&cfg.reposts!=='all'){status='keep';reason='Reposts disabled';}
-    else if(r.kind==='post'&&(!Number.isFinite(r.date)||r.date>=before||Number.isFinite(r.liveDate)&&r.liveDate>=before)){status='keep';reason='At/after cutoff or unknown date';}
-    else if(!r.id){status='review';reason='Original repost ID missing';}
+    else if(!all&&r.kind==='post'&&(!Number.isFinite(r.date)||r.date>=before||Number.isFinite(r.liveDate)&&r.liveDate>=before)){status='keep';reason='At/after cutoff or unknown date';}
+    else if(!id(r.id)){status='review';reason='Exact post ID missing';}
     else if(ex.length&&(unknownEx||!known(r))&&!yes.has(r.key)){status='review';reason='Verify outside every excluded thread';}
     return {...r,status,reason};});}
 function budget(log,now=Date.now()){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,30-recent.length),wait:Math.max(0,60000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:log.some(x=>x.state==='pending'||x.state==='uncertain')};}

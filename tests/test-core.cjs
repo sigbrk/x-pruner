@@ -30,3 +30,12 @@ test('previous cleanup page must be the exact X status, not an unrelated URL',()
   assert.equal(P.sameStatusPage('https://x.com/i/web/status/12345','12345'),true);
   for(const url of ['https://x.com/bob/status/12346','https://evil.example/bob/status/12345','https://x.com/bob/status/12345/photo/1','https://x.com/home'])assert.equal(P.sameStatusPage(url,'12345'),false);
 });
+
+test('all-posts scope removes date and thread filters, but keeps owner, ID and repost checks',()=>{
+  const r={kind:'repost',key:'r:12345',id:'12345',owner:'alice',date:null};
+  const all={...cfg,allPosts:true,before:'',exclusions:'11111'};
+  const posts=[post('11111',boundary),post('22222',null,{archive:false,live:true}),post('33333',old,{owner:'bob'}),{...post('44444'),id:null},r];
+  assert.deepEqual(row(posts,all),['eligible','eligible','keep','review','keep']);
+  assert.deepEqual(row(posts,{...all,reposts:'all'}),['eligible','eligible','keep','review','eligible']);
+  assert.throws(()=>row(posts,{...all,allPosts:false}));
+});

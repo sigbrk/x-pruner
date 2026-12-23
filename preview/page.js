@@ -27,7 +27,12 @@ function scanPage(owner,reposts){const path=location.pathname.toLowerCase();cons
   if(c.author!==owner||social.some(s=>/reposted|retweeted/i.test(s)))continue;
   out.push({key:'p:'+c.id,id:c.id,kind:'post',date:c.date,liveDate:c.date,owner,author:c.author,text:c.text,live:true,archive:false});
 }return out;}
-function target(item,owner,before){const path=location.pathname.match(/\/status\/(\d+)(?:\/|$)/);if(path?.[1]!==item.id)throw Error('Unexpected post page.');const c=one(cards().filter(c=>c.id===item.id),'exact post');if(item.kind==='post'&&(c.author!==owner||c.date>=before||Math.abs(c.date-item.date)>=1000))throw Error('Post ownership, timestamp or cutoff mismatch.');if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
+function target(item,owner,before){const path=location.pathname.match(/\/status\/(\d+)(?:\/|$)/);if(path?.[1]!==item.id)throw Error('Unexpected post page.');const c=one(cards().filter(c=>c.id===item.id),'exact post');if(item.kind==='post'){
+  if(c.author!==owner)throw Error('Post ownership mismatch.');
+  // An explicit null cutoff is only sent for the user's all-posts mode.
+  // Missing/invalid cutoff values never silently disable date protection.
+  if(before!==null&&(!Number.isFinite(before)||!Number.isFinite(item.date)||c.date>=before||Math.abs(c.date-item.date)>=1000))throw Error('Post timestamp or cutoff mismatch.');
+}if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
 async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;while(Date.now()<end){try{const v=fn();if(v)return v;}catch(e){last=e;}await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
 let prepared=null;
 async function prepare(item,owner,before){prepared=null;await health(owner);const c=target(item,owner,before);if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');if(item.kind==='repost'){
