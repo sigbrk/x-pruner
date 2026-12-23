@@ -1,0 +1,6 @@
+# Generated Firefox installation packages
+*.zip
+*.xpi
+__pycache__/
+*.pyc
+node_modules/

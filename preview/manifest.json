@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Local X Pruner",
+  "version": "1.1.0",
+  "description": "Review and remove your own old X posts, with local storage and optional archive import.",
+  "permissions": ["storage", "scripting", "webRequest", "unlimitedStorage"],
+  "host_permissions": ["https://x.com/*", "https://twitter.com/*"],
+  "background": {"scripts": ["background.js"]},
+  "action": {"default_title": "Open X Pruner"},
+  "browser_specific_settings": {"gecko": {"id": "local-x-pruner@example.invalid", "strict_min_version": "128.0"}}
+}

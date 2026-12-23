@@ -1,1 +1,46 @@
-# x-pruner
+# Local X Pruner for Firefox
+
+Unsigned, local-only WebExtension (Manifest V3, Firefox 128+). No Python, Playwright, external services, passwords, or developer API required to **use** it. The optional tests/test-page.py developer test uses Playwright only to simulate web pages; it is not part of extension execution.
+
+**Warning:** X's [automation rules](https://help.x.com/en/rules-and-policies/x-automation) prohibit non-API scripting of X and say permanent suspension is possible. No batch size or delay guarantees safety. Deletion is irreversible. The extension does not spoof fingerprints, conceal automation, bypass CAPTCHAs, or retry restrictions. For a policy-compliant alternative, use manual deletion or X's official API.
+
+## Installation (Firefox)
+
+Build or update the unsigned install ZIP from a local checkout (Python 3.9+, no third-party dependencies):
+
+```sh
+git pull --ff-only && python3 tools/package-preview.py x-pruner-install.zip
+```
+
+For a first checkout, run `git clone https://github.com/sigbrk/x-pruner.git` and `cd x-pruner` first.
+
+1. Open Firefox and go to `about:debugging#/runtime/this-firefox`.
+2. Select **Load Temporary Add-on**, then select `x-pruner-install.zip` directly. The build packages the contents of `preview/` with the manifest at the ZIP root. No extraction is needed.
+3. Open X and sign into the account you want to prune, in English. Do not provide your password to the extension. Click **Local X Pruner** in Firefox's extensions menu (puzzle-piece icon) to open its dashboard.
+
+This is not a Mozilla-signed add-on. Firefox removes temporary extensions on restart. Reload the same package using the same stable extension ID to continue. The extension ID remains unchanged across builds. Storage persistence is not guaranteed when unloading or reinstalling temporary add-ons; check the inventory, attempt log and budget before resuming; do not reinstall or clear storage to bypass limits. An interrupted attempt must be manually inspected. Permanent installation requires Mozilla signing; no signature is included. See [Mozilla's installation guide](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/).
+
+## Workflow
+
+1. Enter your handle, exclusive UTC cutoff (e.g. 2022-01-01 retains all posts on that date and later), and excluded thread URLs or numeric IDs (one per line). Reposts default to **skip**. Select **Undo all discovered reposts** only if you want to remove all found native reposts, including ones after the cutoff. Save.
+2. Select your existing X tab in the dashboard. **Open old-post search** opens `from:your_handle until:YYYY-MM-DD` in Latest view. Return to the dashboard after the results load. **Scan loaded posts** collects currently rendered posts; **Scan 10 screens** additionally scrolls up to nine times. **Browse & collect** activates your selected X tab and samples rendered posts once per second while you browse and scroll normally. It produces no scroll or click events. It ends when you switch away from X, navigate, stop, or reach 10 minutes. Switch back to the dashboard to review. Existing single-screen and 10-screen scan modes remain available. Repeat or scroll manually to discover further results. Search can omit old posts or replies. You can also scan your own profile and Replies tab. Native reposts can be discovered from your own profile when an explicit “You reposted” indicator is visible. There is no guarantee of full history coverage.
+3. Optional archive: extract your X archive, select its `data/account.js` and all `data/tweets.js`, `tweets-part1.js`, etc. in the multi-file picker, and import. JSON is parsed locally without evaluating JS. Account mismatch is rejected. Archive entries without an identifiable native repost source ID require manual review. Numeric IDs without exact string representation are not guessed.
+4. Review the inventory. **Eligible** posts can be selected individually or with **Select eligible**. **Needs review** records stay out of the batch unless you have manually confirmed each record is outside every excluded thread. Known protected posts cannot be overridden. **Protected / skipped** includes the cutoff, excluded thread members, and disabled reposts. You can export the entire preview as JSON.
+5. Thread exclusion: archive parent/conversation links are treated as connected components to protect known ancestors, descendants and branches. Live-only records and incomplete chains require review when exclusions are set. If a protected ID is absent from known metadata, other records also require review. This cannot reconstruct thread membership absent from archive or page metadata; list all known protected post IDs and check unknown records yourself. Quote posts are distinct authored posts, not native reposts. If a thread crosses the cutoff, exclude it to keep older members as well.
+6. For the first live test, select exactly one eligible post, keep **Require confirmation for each post** enabled, type `DELETE @your_handle`, and click **Start batch**. The dashboard navigates the selected X tab, checks the signed-in handle, exact status ID, ownership and timestamp, opens the explicit Delete confirmation (or Undo Repost), and records the attempt before clicking. Reposts require explicit acknowledgement of the date exception and a verified current repost state. Unconfirmed or ambiguous actions stop. Use **Stop** to prevent further actions; a click already sent may finish. Inspect the log and X page after every batch.
+7. Subsequent batches require explicit approval. Defaults: maximum 5 attempts per batch, 60 seconds between attempts, 30 recorded attempts per rolling 24 hours. These are arbitrary conservative local limits, NOT X-approved thresholds. No parallelism or unattended resumption. The dashboard must stay open. A restriction response, account mismatch, challenge, unexpected control, missing confirmation or failed verification raises a persistent local hold. Check X manually and do not resume during any restriction. Resolve uncertain entries only after inspecting every involved post; these attempts will not be retried automatically. Clear local holds only after confirming the account is not restricted. Clearing the inventory preserves the attempt log.
+
+## Architecture / privacy
+
+The dashboard is an extension tab; `core.js` plans locally from saved configuration and inventory. `page.js` runs in the selected X tab's extension content-script context to inspect rendered DOM and interact with visible controls; no private X endpoints are called directly. `background.js` watches HTTP restriction statuses on the active X tab and opens the dashboard. `browser.storage.local` stores config, preview, thread-review decisions, attempts and holds. Web Locks serializes dashboard operations. It does not read cookies or passwords, upload your archive, or send data to a third-party server. Stored text is not encrypted; treat browser storage and exports as private. The extension requests X-only host access, scripting, storage, unlimitedStorage (large archives), and webRequest (restriction status monitoring).
+
+## Validation / limitations
+
+- `node --test tests/test-core.cjs` — 9 offline logic tests: cutoff, connected threads, unknown threads, repost options, exact IDs, merge and attempt budget.
+- `python3 tests/test-page.py` — 9 offline simulated X DOM checks in Chromium using synthetic pages with no external navigation. For this optional test, install Python Playwright and run `python3 -m playwright install chromium`; alternatively set `CHROMIUM_PATH` to an installed Chromium executable. They are not required for installing or using the add-on.
+- The live X UI and actual Firefox installation have not been tested in this environment. X selectors may change. If the script stops, do not weaken safety checks merely to make it continue. The browser fixture tests are not evidence of live compatibility, completeness, or account safety.
+- No permanent signing, no automatic thread reconstruction from live conversation pages, no guarantee of discovering all historical reposts/posts. A live repost timestamp cannot be independently verified, hence the skip/all modes only.
+
+## Version 1.1.0
+
+Adds foreground-only, user-driven discovery. Inspired by the visible-tab guard in your discord-collector runner; no trace replay, artificial wheel/mouse input, fingerprint spoofing, or other detection evasion is included. The existing deletion mechanism, approval, cutoff, exclusions, repost settings, and limits are unchanged. This reduces the need for automated scrolling but does not make automated deletion undetectable or policy-compliant.
