@@ -10,7 +10,7 @@ B.action.onClicked.addListener(async () => {
 B.webRequest.onCompleted.addListener(async d => {
   if (![401,403,420,429].includes(d.statusCode) || d.tabId < 0) return;
   const {activePrune} = await B.storage.local.get('activePrune');
-  if (activePrune?.tabId === d.tabId && Date.now()-activePrune.started < 3600000) {
+  if ((activePrune?.tabId === d.tabId || activePrune?.verifyTabId === d.tabId) && Date.now()-activePrune.started < 3600000) {
     await B.storage.local.set({hold:{at:Date.now(), reason:`X returned HTTP ${d.statusCode}. Check your account before continuing.`}});
   }
 }, {urls:["https://x.com/*", "https://twitter.com/*"]});

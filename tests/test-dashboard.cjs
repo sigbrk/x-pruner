@@ -17,13 +17,15 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   };
   el('filter').value='eligible';el('batchScope').value='all';
   const calls=[];
+  let nextId=9999;
   const tabs=initialTabs.map(x=>({...x}));
   const B={
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
       update:async(id,changes)=>{calls.push(['update',id,changes]);const t=tabs.find(t=>t.id===id);Object.assign(t,changes);return t;},
-      create:async(options)=>{calls.push(['create',options]);const t={...options,id:9999,windowId:1};tabs.push(t);return t;}
+      remove:async id=>{calls.push(['remove',id]);tabs.splice(tabs.findIndex(t=>t.id===id),1);},
+      create:async(options)=>{calls.push(['create',options]);const t={...options,id:nextId++,windowId:1};tabs.push(t);return t;}
     },
     windows:{update:async(id,changes)=>calls.push(['focus',id,changes])}
   };
@@ -124,11 +126,15 @@ test('reposts require no extra approval checkbox; date exception is in the singl
 test('after a missing success toast the dashboard checks the exact URL without another delete',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
   const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
-    switch(cmd){case 'check':return {};case 'prepare':return {nonce:'n'};case 'commit':return {needsVerification:true};case 'verifyRemoval':return {verified:true,unavailable:true,evidence:'Exact post URL reports unavailable after the deletion attempt'};default:throw Error('Unexpected '+cmd);}
+    switch(cmd){case 'check':return {};case 'prepare':return {nonce:'n'};case 'commit':return {clickSent:true,closed:true,needsVerification:true};case 'verifyRemoval':return {verified:true,unavailable:true,evidence:'Exact post URL reports unavailable after the deletion attempt'};default:throw Error('Unexpected '+cmd);}
   }});
   await h.el('run').onclick();
   assert.equal(saved.log[0].state,'unavailable-after-attempt');
-  assert.equal(h.calls.filter(c=>c[0]==='reload').length,1);
+  assert.equal(h.calls.filter(c=>c[0]==='reload').length,0);
+  assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3&&c[2].url).length,1);
+  assert.equal(h.calls.find(c=>c[2]==='verifyRemoval')[1],9999);
+  assert.equal(h.calls.find(c=>c[0]==='create')[1].active,false);
+  assert.deepEqual(h.calls.find(c=>c[0]==='remove'),['remove',9999]);
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit','verifyRemoval']);
   assert.equal(saved.hold,undefined);
 });
@@ -153,7 +159,7 @@ test('inactive tab is activated before opening any menu, without repeating prepa
   const h=await setup([{...ownTab,active:false}],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare'){prepared++;return {nonce:'n'};}
-    if(cmd==='commit')return {verified:true};
+    if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
     throw Error('Unexpected '+cmd);
   }});
   await h.el('run').onclick();
@@ -176,7 +182,7 @@ test('second post visible on stale read is checked twice, never deleted twice',a
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit'){
       committed.push(nonce);
-      return nonce==='10002'?{needsVerification:true}:{verified:true};
+      return nonce==='10002'?{clickSent:true,closed:true,needsVerification:true}:{clickSent:true,closed:true,verified:true};
     }
     if(cmd==='verifyRemoval'){
       assert.equal(item.id,'10002');
@@ -195,7 +201,7 @@ test('still present stops before post three and no selector hold is persisted',a
   const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd,item,nonce})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
-    if(cmd==='commit')return nonce==='10001'?{verified:true}:undefined;
+    if(cmd==='commit')return nonce==='10001'?{clickSent:true,closed:true,verified:true}:{clickSent:true,closed:true,needsVerification:true};
     if(cmd==='verifyRemoval')return {present:true};
   }});
   await h.el('run').onclick();
@@ -208,12 +214,12 @@ test('still present stops before post three and no selector hold is persisted',a
 });
 test('legacy reviewed-no-retry and matching stale hold recover across dashboard restart',async()=>{
   const old=attempt();
-  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)],log:[{...attempt('10001','confirmed'),note:'posted'},old],hold:{at:old.at,reason:old.note}};
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2,{archive:true}),readyPost(3)],log:[{...attempt('10001','confirmed'),note:'posted'},old],hold:{at:old.at,reason:old.note}};
   const h=await setup([],{saved,locks:true,confirmations:[true],removalMock:({cmd,item,nonce})=>{
     if(cmd==='verifyRemoval')return {present:true};
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
-    if(cmd==='commit')return {verified:true};
+    if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
   }});
   assert.equal(h.el('hold').textContent,'');
   assert.match(h.el('recovery').textContent,/Previous attempt/);
@@ -256,30 +262,28 @@ test('new run clears old diagnostics and history stays separate even when cancel
   assert.match(h.el('log').textContent,/10002/);
 });
 
-test('same-URL verification waits for reload completion even when the old tab says complete',async()=>{
-  const saved={cfg:savedCfg,rows:[readyPost(1)]};
-  let completed=false,listener,polls=0;
-  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
-    if(cmd==='check')return {};
-    if(cmd==='prepare')return {nonce:'n'};
-    if(cmd==='commit')throw Error('page closed message channel');
-    if(cmd==='verifyRemoval'){
-      assert.equal(completed,true);
-      return {verified:true,unavailable:true};
-    }
-  }});
-  const tabs=h.context.browser.tabs;
-  tabs.onUpdated={addListener(fn){listener=fn;},removeListener(fn){assert.equal(fn,listener);listener=null;}};
-  const get=tabs.get;
-  tabs.get=async id=>{
-    if(listener&&++polls===3){completed=true;listener(id,{status:'complete'});}
-    return get(id);
-  };
-  await h.el('run').onclick();
-  assert.equal(saved.log[0].state,'unavailable-after-attempt');
-  assert.equal(polls,3);
-  assert.equal(listener,null);
-  assert.equal(h.calls.filter(c=>c[2]==='commit').length,1);
+test('a lost reply or an open popup cannot trigger navigation, verification or another delete',async()=>{
+  for(const outcome of ['disconnect','missing','open','failed','unacknowledged']){
+    const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+    const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+      if(cmd==='check')return {};
+      if(cmd==='prepare')return {nonce:'n'};
+      if(cmd==='commit'){
+        if(outcome==='disconnect')throw Error('page closed message channel');
+        if(outcome==='missing')return undefined;
+        if(outcome==='failed')return {error:'Expected exactly one delete confirmation; found 0.'};
+        if(outcome==='open')return {clickSent:true,closed:false,needsVerification:true};
+        return {needsVerification:true};
+      }
+      throw Error('Unexpected '+cmd);
+    }});
+    await h.el('run').onclick();
+    assert.equal(saved.log.length,1);
+    assert.equal(saved.log[0].state,'uncertain');
+    assert.equal(h.calls.filter(c=>c[0]==='reload'||c[0]==='create').length,0);
+    assert.equal(h.calls.filter(c=>c[0]==='update'&&c[2].url).length,1);
+    assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit']);
+  }
 });
 test('rechecking cannot override exclusions or bypass manual selection',async()=>{
   const row=readyPost(2);

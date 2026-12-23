@@ -28,14 +28,17 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link,...makeButtons(buttons),...(quoteButtons.length?[node('DIV',{'role':'link'},makeButtons(quoteButtons))]:[])]);
   const cell=node('DIV',{'data-testid':cellTestId},[article,...makeButtons(cellButtons),...(otherArticle?[node('ARTICLE',{},[])]:[])]);
   let visible=!missing&&!delay,clicks=0,dispatch,observer;
+  const events=[];
   let overlay=null,afterSleep=null;
   const afterTick=fn=>{afterSleep=fn;};
-  function connectMenu({flash=false,delaySheet=0,wrong=false,duplicate=false,disabled=false}={}){
+  function connectMenu({flash=false,delaySheet=0,wrong=false,duplicate=false,disabled=false,stayOpen=false,slowClose=false}={}){
     const button=article.querySelectorAll('button')[0];
     button.click=()=>{
+      events.push("menu");
       const del=node('BUTTON',{role:'menuitem',text:'Delete'});
       overlay=node('DIV',{role:'menu'},[del]);
       del.click=()=>{
+        events.push('menu Delete');
         // Match the observed nested button and separate Cancel control.
         const label=node('SPAN',{text:'Delete'});
         const confirm=node('BUTTON',{'data-testid':'confirmationSheetConfirm',role:'button',type:'button'},
@@ -45,10 +48,14 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
         const cancel=node('BUTTON',{text:'Cancel'});
         const sheet=node('DIV',{role:'alertdialog',text:wrong?'Delete message?':'Delete post?'},[confirm,cancel,...(duplicate?[node('BUTTON',confirm.attrs)]:[])]);
         overlay=null;
-        if(delaySheet)afterTick(()=>{clock+=delaySheet;overlay=sheet;});
-        else overlay=sheet;
+        function show(){events.push('popup');overlay=sheet;}
+        if(delaySheet)afterTick(()=>{clock+=delaySheet;show();});
+        else show();
         confirm.click=()=>{
-          clicks++;visible=false;overlay=null;
+          clicks++;events.push('confirm');
+          if(stayOpen)return;
+          if(slowClose){afterTick(()=>{events.push('closed');visible=false;overlay=null;});return;}
+          visible=false;overlay=null;
           if(flash){
             overlay=node('DIV',{'data-testid':'toast',text:'Your post was deleted.'});
             observer?.();
@@ -71,7 +78,7 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   class FakeDate extends Date{static now(){return clock;}}
   const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
   vm.runInContext(source,context);
-  return {connectMenu,hideSheet(){const sheet=overlay;overlay=null;return ()=>{overlay=sheet;};},afterTick,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
+  return {events,connectMenu,hideSheet(){const sheet=overlay;overlay=null;return ()=>{overlay=sheet;};},afterTick,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
 }
 test('full purge matches exact ID and author with no timestamp element',()=>{
   const {lookup,item}=fixture();assert.equal(lookup.target(item,'alice',null).id,item.id);
@@ -202,4 +209,25 @@ test('wrong, ambiguous and disabled confirmations never authorize a click',async
     assert.equal(prep.nonce,undefined);
     assert.equal(h.clicks(),0);
   }
+});
+
+test('menu, Delete, delayed popup, one confirmation, dismissal, then verification',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.connectMenu({delaySheet:2000,slowClose:true});
+  const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+  assert.deepEqual(h.events,['menu','menu Delete','popup']);
+  const result=await h.send('commit',{nonce:prep.nonce});
+  assert.deepEqual(h.events,['menu','menu Delete','popup','confirm','closed']);
+  assert.equal(result.clickSent,true);assert.equal(result.closed,true);
+  assert.equal(result.needsVerification,true);
+  assert.equal(h.clicks(),1);
+});
+test('popup remaining open stops after one click and never requests a reload',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.connectMenu({stayOpen:true});
+  const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+  const result=await h.send('commit',{nonce:prep.nonce});
+  assert.match(result.error,/popup did not close/);
+  assert.equal(result.needsVerification,undefined);
+  assert.equal(h.clicks(),1);
 });

@@ -128,41 +128,35 @@ async function message(tab,cmd,extra={}){
   try{response=await B.tabs.sendMessage(tab,request);}
   catch(e){
     // Never replay a commit, even if the content script disconnected.
-    if(cmd==='commit')return {needsVerification:true};
+    if(cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
     if(!['scan','check','browseScan','verifyRemoval'].includes(cmd))throw Error('X tab navigated or disconnected.');
     await B.scripting.executeScript({target:{tabId:tab},files:['page.js']});
     response=await B.tabs.sendMessage(tab,request);
   }
-  if(!response&&cmd==='commit')return {needsVerification:true};
+  if(!response&&cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
   if(!response||response.error)throw Error(response?.error||'Missing X tab response.');
   return response;
 }
-async function nav(tab,url,{fresh=false}={}){
+async function openStatus(tab,url){
   const id=P.statusId(url);
-  lastTarget={owner:cfg.username,tabId:tab,id};
-  const current=fresh?await B.tabs.get(tab):null;
-  const reload=current&&P.sameStatusPage(current.url,id);
-  // A reload can resolve before the old document goes away. Do not verify
-  // against that document just because its URL and ready state still match.
-  let completed=!reload||!B.tabs.onUpdated;
-  const listener=(tid,change)=>{if(tid===tab&&change.status==='complete')completed=true;};
-  if(reload)B.tabs.onUpdated?.addListener(listener);
-  try{
-    if(reload)await B.tabs.reload(tab,{bypassCache:true});
-    else await B.tabs.update(tab,{url});
-    const deadline=Date.now()+25000;
-    while(Date.now()<deadline){
-      if(stopped)throw Error('Stopped by user.');
-      await checkHold();
-      const t=await B.tabs.get(tab);
-      if(completed&&t.status==='complete'&&P.sameStatusPage(t.url,id)){
-        await sleep(500);
-        return;
-      }
-      await sleep(300);
+  const current=await B.tabs.get(tab);
+  if(!P.sameStatusPage(current.url,id))await B.tabs.update(tab,{url});
+  const deadline=Date.now()+25000;
+  while(Date.now()<deadline){
+    if(stopped)throw Error('Stopped by user.');
+    await checkHold();
+    const t=await B.tabs.get(tab);
+    if(t.status==='complete'&&P.sameStatusPage(t.url,id)){
+      await sleep(500);
+      return;
     }
-    throw Error(`X did not finish loading post ${id}.`);
-  }finally{if(reload)B.tabs.onUpdated?.removeListener(listener);}
+    await sleep(300);
+  }
+  throw Error(`X did not finish loading post ${id}.`);
+}
+async function nav(tab,url){
+  lastTarget={owner:cfg.username,tabId:tab,id:P.statusId(url)};
+  await openStatus(tab,url);
 }
 // Old builds persisted ordinary page errors in the same field as HTTP holds.
 function pageError(reason){
@@ -230,6 +224,29 @@ function postURL(item){
   const author=item.kind==='post'?cfg.username:/^[a-z0-9_]{1,15}$/i.test(item.author||'')?item.author:'i/web';
   return `https://x.com/${author}/status/${item.id}`;
 }
+// Verification has no navigation rights over the tab used for deletion.
+// Use an inactive tab for one read, then discard only the tab we created.
+async function readFreshStatus(source,item){
+  const options={active:false,url:'about:blank'};
+  if(source!=null)options.windowId=(await B.tabs.get(source)).windowId;
+  const probe=await B.tabs.create(options);
+  try{
+    await B.storage.local.set({activePrune:{tabId:source,verifyTabId:probe.id,started:Date.now()}});
+    await checkHold();
+    if(stopped)throw Error('Stopped by user.');
+    await openStatus(probe.id,postURL(item));
+    if(stopped)throw Error('Stopped by user.');
+    const result=await message(probe.id,'verifyRemoval',{item,owner:cfg.username});
+    await checkHold();
+    return result;
+  }finally{
+    const current=await B.tabs.get(probe.id).catch(()=>null);
+    if(current&&!current.active&&(current.url==='about:blank'||P.sameStatusPage(current.url,item.id))){
+      await B.tabs.remove(probe.id).catch(()=>{});
+    }
+    if(source!=null)await markActive(source);
+  }
+}
 async function verification(tab,item,{checks=2}={}){
   let result;
   for(let i=0;i<checks;i++){
@@ -239,9 +256,7 @@ async function verification(tab,item,{checks=2}={}){
     await checkHold();
     status(`Checking ${item.id} · read-only ${i+1}/${checks}`);
     try{
-      await nav(tab,postURL(item),{fresh:true});
-      if(stopped)throw Error('Stopped by user.');
-      result=await message(tab,'verifyRemoval',{item,owner:cfg.username});
+      result=await readFreshStatus(tab,item);
       if(result.verified)return result;
       if(!result.present)throw Error(`Could not verify ${item.id}. No clear result.`);
     }catch(e){
@@ -261,23 +276,14 @@ async function saveOutcome(entry,result){
   await B.storage.local.set({log});
   renderLog();
 }
-async function recoveryTab(item){
-  const tabs=await xTabs();
-  const found=tabs.find(t=>P.sameStatusPage(t.url,item.id))||P.pickDiscoveryTab(tabs,cfg.username,tabId);
-  if(found)return found.id;
-  const created=await B.tabs.create({url:postURL(item),active:false});
-  return created.id;
-}
 async function recheck(){
   await checkHold();
   const entry=recoverable();
   if(!entry){status('Nothing to recheck.');return;}
   const item=rows.find(r=>r.key===entry.key&&r.id===entry.id&&r.owner===cfg.username);
   if(!item||!P.id(item.id)||entry.owner&&entry.owner!==cfg.username)throw Error('Load the matching account and archive to recheck this attempt.');
-  const tab=await recoveryTab(item);
-  await markActive(tab);
   try{
-    const result=await verification(tab,item);
+    const result=await verification(null,item);
     await checkHold();
     if(result.present){
       entry.state='requeued';
@@ -313,12 +319,8 @@ async function executeRemoval(tab,item,nonce){
   await B.storage.local.set({log});
   renderLog();
   try{
-    let result;
-    try{result=await message(tab,'commit',{nonce});}
-    catch(e){
-      if(!pageError(e.message))throw e;
-      result={needsVerification:true};
-    }
+    status(`Confirming ${item.id} and waiting for X to close the popup…`);
+    let result=await message(tab,'commit',{nonce});
     if(result.notSent===true&&result.blocked){
       // Only the explicit pre-click response can cancel a pending entry.
       // A lost response still requires read-only verification.
@@ -326,6 +328,9 @@ async function executeRemoval(tab,item,nonce){
       await B.storage.local.set({log:remaining});
       log=remaining;
       return result;
+    }
+    if(result.clickSent!==true||result.closed!==true){
+      throw Error('No confirmation that the popup closed. Inspect X and use Recheck.');
     }
     if(result.needsVerification)result=await verification(tab,item);
     await saveOutcome(entry,result);
@@ -387,6 +392,7 @@ async function run(){
       if(stopped)break;
       await foregroundPost(tab,item);
       if(stopped)break;
+      status(`Opening the menu and waiting for confirmation · ${item.id}`);
       const prep=await message(tab,'prepare',{item,owner:cfg.username,before});
       if(stopped)break;
       if(prep.blocked||prep.unavailable)return showBlocked(prep);

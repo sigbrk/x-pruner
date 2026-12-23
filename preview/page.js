@@ -117,7 +117,25 @@ async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false
   }
   throw Error(`Could not verify ${item.id}. X showed no clear result.`);
 }
-async function clickAndObserve(button,item,owner){
+function sheetOpen(dialog){
+  // The button may be removed before the surrounding dialog finishes closing.
+  return !!(dialog?.isConnected&&dialog.getClientRects().length&&
+    getComputedStyle(dialog).visibility!=='hidden'&&dialog.getAttribute('aria-hidden')!=='true')||
+    test('confirmationSheetConfirm').length>0;
+}
+async function waitForDismissal(dialog,owner){
+  const deadline=Date.now()+15000;
+  let closedAt=null;
+  while(true){
+    await checkWarnings(owner);
+    if(sheetOpen(dialog))closedAt=null;
+    else if(closedAt===null)closedAt=Date.now();
+    else if(Date.now()-closedAt>=500)return;
+    if(Date.now()>=deadline)throw Error('Delete popup did not close. Batch paused on this post. Inspect X before using Recheck.');
+    await sleep(125);
+  }
+}
+async function clickAndObserve(button,item,owner,dialog=null){
   // Start observing before the single irreversible click. Background timers
   // can miss a brief toast between polls, particularly after a route change.
   let seen=false;
@@ -126,7 +144,10 @@ async function clickAndObserve(button,item,owner){
   try{
     watcher?.observe(document.body,{childList:true,subtree:true,characterData:true});
     button.click();
-    return await observeRemoval(item,owner,false,12000,()=>seen);
+    if(dialog)await waitForDismissal(dialog,owner);
+    const result=await observeRemoval(item,owner,false,12000,()=>seen);
+    if(dialog&&sheetOpen(dialog))throw Error('Delete popup reopened. Batch paused on this post.');
+    return {...result,clickSent:true,closed:true};
   }finally{watcher?.disconnect();}
 }
 // The actual X button uses data-testid="caret" and aria-label="More".
@@ -215,16 +236,26 @@ function confirmationState(){
   if(!correctLabel||!correctDialog||button.closest('article')){
     return {diagnostics:{...diagnostics,correctDialog,correctLabel}};
   }
+  // During opening animations the button may already have a layout box
+  // while an overlay still intercepts the click.
+  if(document.elementFromPoint&&button.getBoundingClientRect){
+    const box=button.getBoundingClientRect();
+    const hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
+    if(!hit||!button.contains(hit)||getComputedStyle(button).pointerEvents==='none'){
+      return {diagnostics:{...diagnostics,obscured:true}};
+    }
+  }
   return {button,dialog,diagnostics};
 }
 
 // A background tab can suspend timers until after the deadline. React can
 // also replace the control between preparation and commit. Wake on DOM changes
 // and always examine the current document before deciding the wait expired.
-function waitForSheet(ms){
+function waitForSheet(ms,settleMs=0){
   return new Promise((resolve,reject)=>{
-    let timer,observer,finished=false;
-    const end=Date.now()+ms;
+    let timer,observer,finished=false,previous=null,readyAt=0;
+    let end=Date.now()+ms;
+    let extended=false;
     function cleanup(){
       finished=true;
       observer?.disconnect();
@@ -234,9 +265,19 @@ function waitForSheet(ms){
       if(finished)return;
       try{
         const state=confirmationState();
-        if(state.button||Date.now()>=end){
+        const now=Date.now();
+        if(state.button!==previous){
+          previous=state.button;
+          readyAt=now+settleMs;
+          // Allow a final settling interval if the browser delayed the timer.
+          if(previous&&readyAt>=end&&!extended){end=readyAt+500;extended=true;}
+        }
+        if(state.button&&now>=readyAt){
           cleanup();
           resolve(state);
+        }else if(now>=end){
+          cleanup();
+          resolve({diagnostics:{...state.diagnostics,settling:!!state.button}});
         }
       }catch(e){cleanup();reject(e);}
     }
@@ -255,7 +296,8 @@ function waitForSheet(ms){
 function sheetFailure(item,state){
   const d=state.diagnostics;
   const reason=!d.matched?'did not appear':d.visible!==1?
-    'was hidden or ambiguous':d.disabled?'was disabled':'did not match the Delete post dialog';
+    'was hidden or ambiguous':d.disabled?'was disabled':d.obscured?'was covered':
+    d.settling?'did not settle':d.dialogReplaced?'changed before confirmation':'did not match the Delete post dialog';
   return {blocked:`Delete confirmation for ${item.id} ${reason}. No deletion sent. See selector diagnostics.`,
     diagnostics:d};
 }
@@ -280,7 +322,7 @@ async function prepare(item,owner,before){
     const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));
     requireTarget(item,owner,before);
     del.click();
-    const sheet=await waitForSheet(20000);
+    const sheet=await waitForSheet(20000,500);
     if(!sheet.button){await health(owner);return sheetFailure(item,sheet);}
     dialog=sheet.dialog;
   }
@@ -302,16 +344,16 @@ async function commit(nonce){
     if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');
     return clickAndObserve(b,item,owner);
   }
-  await waitForSheet(4000);
+  const settled=await waitForSheet(4000,250);
   await health(owner);
   requireTarget(item,owner,before);
-  const state=confirmationState();
-  if(!state.button||state.dialog!==p.dialog){
+  const state=settled.button?confirmationState():settled;
+  if(!state.button||state.button!==settled.button||state.dialog!==p.dialog){
     if(state.button)state.diagnostics.dialogReplaced=true;
     return {...sheetFailure(item,state),notSent:true};
   }
   if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');
-  return clickAndObserve(state.button,item,owner);
+  return clickAndObserve(state.button,item,owner,state.dialog);
 }
 B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner,8000);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
 })();
