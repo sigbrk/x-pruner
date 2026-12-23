@@ -78,7 +78,7 @@ function fixture({id='12345',author='alice',linkSuffix='',headerId=null,headerDa
   class FakeDate extends Date{static now(){return clock;}}
   const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{sendMessage:async m=>progress.push(m),onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
   vm.runInContext(source,context);
-  return {events,progress,replaceButton(){
+  return {context,events,progress,replaceButton(){
     const original=article.querySelectorAll('button')[0];
     const fresh=node('BUTTON',original.attrs);
     fresh.parent=fresh.parentElement=article;
@@ -276,4 +276,58 @@ test('missing article reports progress through timeout without any click',async(
   assert.ok(r.unavailable);
   assert.ok(h.progress.filter(m=>m.detail.includes('articles=0')).length>=6);
   assert.equal(h.events.length,0);
+});
+
+function graphFixture(){
+  const h=fixture();
+  h.context.document.cookie='ct0=testcsrf';
+  h.context.AbortSignal=AbortSignal;
+  const meta={client:'A'.repeat(80),DeleteTweet:'1234567890abc',DeleteRetweet:'abcdefghijk'};
+  h.remove=(extra={})=>h.send('graphRemove',{item:{...h.item,owner:'alice'},before:null,owner:'alice',meta,...extra});
+  return h;
+}
+test('post and repost requests are same-origin and require independent verification',async()=>{
+  for(const kind of ['post','repost']){
+    const h=graphFixture();
+    let request;
+    h.context.fetch=async(url,options)=>{
+      request={url,options};
+      return {ok:true,status:200,json:async()=>({data:{delete_tweet:{}}})};
+    };
+    const result=await h.remove({item:{...h.item,owner:'alice',kind}});
+    assert.ok(result.needsVerification,result.error);
+    assert.equal(result.verified,undefined);
+    assert.equal(request.options.credentials,'same-origin');
+    assert.equal(request.options.redirect,'error');
+    assert.ok(request.url.endsWith(kind==='post'?'/DeleteTweet':'/DeleteRetweet'));
+    const body=JSON.parse(request.options.body);
+    assert.equal(body.variables[kind==='post'?'tweet_id':'source_tweet_id'],h.item.id);
+    assert.equal(h.clicks(),0);
+  }
+});
+test('wrong owner, cutoff or missing session never sends a mutation',async()=>{
+  const h=graphFixture();
+  let calls=0;
+  h.context.fetch=async()=>{calls++;};
+  assert.match((await h.remove({owner:'bob'})).error,/target/);
+  assert.match((await h.remove({before:old})).error,/cutoff/);
+  h.context.document.cookie='';
+  assert.match((await h.remove()).error,/session/);
+  assert.equal(calls,0);
+});
+test('HTTP failures, GraphQL errors and dropped replies stop without replay or leaking the body',async()=>{
+  for(const mode of ['429','errors','disconnect','empty']){
+    const h=graphFixture();
+    let calls=0;
+    h.context.fetch=async()=>{
+      calls++;
+      if(mode==='disconnect')throw Error('sensitive');
+      if(mode==='429')return {ok:false,status:429,headers:{get:()=>null}};
+      return {ok:true,status:200,json:async()=>mode==='empty'?{}:{errors:[{code:326,message:'sensitive'}]}};
+    };
+    const result=await h.remove();
+    assert.match(result.error,/Recheck/);
+    assert.doesNotMatch(result.error,/sensitive/);
+    assert.equal(calls,1);
+  }
 });

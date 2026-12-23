@@ -52,8 +52,63 @@ function beginRun(){
   $('status').textContent='';
   renderLog();
 }
+const presets={
+  default:{daily:30,batch:5,interval:60},
+  slow:{daily:167,batch:167,interval:60},
+  fast:{daily:334,batch:334,interval:60}
+};
+let pace=presets.default;
+function readPace(){
+  return P.pacing(Object.fromEntries(['interval','daily','batch'].map(k=>[k,Number($(k).value)])));
+}
+function updatePace(){
+  const graph=$('method').value==='graphql';
+  $('methodHint').textContent=graph?
+    'Uses your signed-in X tab and an unofficial API. Keep the tab open. A temporary background tab checks each result.':
+    'Opens each post in the foreground and uses its menu.';
+  const n=allBatch()?readyRows().length:selected.size;
+  try{
+    pace=readPace();
+    const {interval,daily,batch}=pace;
+    const budget=P.budget(log,Date.now(),pace);
+    const size=Math.min(n,batch,budget.remaining);
+    const capacity=Math.min(daily,86400/interval);
+    const total=n||10000;
+    const minutes=Math.ceil((Math.min(daily,batch,total)-1)*interval/60);
+    $('estimate').textContent=`${total.toLocaleString('en-US')} ${n?'queued':'example'} items · ~${Math.ceil(total/capacity)} days at full pace · up to ${Math.ceil(Math.min(daily,total)/batch)} batches per daily limit · ~${minutes} min between first and last attempt per full batch.`;
+    $('run').textContent=`Start batch (up to ${size})`;
+    $('run').disabled=working;
+  }catch(e){
+    $('estimate').textContent=e.message;
+    $('run').disabled=true;
+  }
+}
+function applyPace(options){
+  $('method').value=options?.method==='graphql'?'graphql':'dom';
+  let values=presets.default;
+  if(options)try{values=P.pacing(options);}catch{}
+  for(const key of Object.keys(values))$(key).value=String(values[key]);
+  $('preset').value=Object.keys(presets).find(k=>Object.keys(values).every(f=>values[f]===presets[k][f]))||'custom';
+  updatePace();
+}
+function changePace(){
+  if(working)return;
+  updatePace();
+  renderLog();
+  if(!$('run').disabled)B.storage.local.set({pacing:{...pace,method:$('method').value}}).catch(err);
+}
+$('method').onchange=changePace;
+$('preset').onchange=()=>{
+  const preset=presets[$('preset').value];
+  if(preset)applyPace({...preset,method:$('method').value});
+  changePace();
+};
+for(const key of ['interval','daily','batch'])$(key).oninput=()=>{
+  $('preset').value='custom';
+  changePace();
+};
 function renderLog(){
-  const budget=P.budget(log,Date.now());
+  const budget=P.budget(log,Date.now(),pace);
   $('budget').textContent=`${budget.remaining} attempts remaining in rolling 24h. ${budget.wait?Math.ceil(budget.wait/1000)+'s until next attempt.':''}`;
   $('hold').textContent=hold?`Active hold since ${clock(hold.at)} · ${hold.reason}`:'';
   $('ack').hidden=!hold;
@@ -82,7 +137,7 @@ function render(){
   $('none').disabled=working||!included;
   $('batchSummary').textContent=allBatch()?`All ${ready.length} ready posts included — no selection needed.`:`${selected.size} of ${ready.length} ready posts individually selected.`;
   $('batchMode').textContent=scopeText();
-  $('run').textContent=`Start batch (up to ${Math.min(5,included,P.budget(log,Date.now()).remaining)})`;
+  updatePace();
   syncScopeControls();
   const type=$('filter').value;
   const list=view.filter(r=>type==='all'||r.status===type).sort((a,b)=>(a.date??0)-(b.date??0));
@@ -143,10 +198,10 @@ async function message(tab,cmd,extra={}){
   const token=trace.beginRequest(tab,cmd);
   const request={pruner:true,cmd,...extra,traceToken:token};
   const begin=Date.now();
-  const readOnly=['scan','check','browseScan','verifyRemoval'].includes(cmd);
+  const readOnly=['scan','check','graphSetup','browseScan','verifyRemoval'].includes(cmd);
   try{
     let response;
-    const retries=readOnly&&extra.expectedId?8:2;
+    const retries=readOnly&&(extra.expectedId||cmd==='graphSetup')?8:2;
     for(let attempt=0;attempt<=retries;attempt++){
       if(stopped&&cmd!=='commit')throw Error('Stopped by user.');
       try{
@@ -382,15 +437,57 @@ async function foregroundPost(tab,item){
     await B.windows.update(current.windowId,{focused:true});
   }
 }
-async function executeRemoval(tab,item,nonce){
+// Read only public client metadata. Never execute downloaded JavaScript.
+async function graphMetadata(urls,operations){
+  const meta={};
+  let loaded=0;
+  for(const url of [...new Set(urls)].slice(0,12)){
+    if(stopped)throw Error('Stopped by user.');
+    if(!/^https:\/\/abs\.twimg\.com\/responsive-web\/[\w-]+\/[\w.-]+\.js$/.test(url))continue;
+    let source;
+    try{
+      trace.write('GraphQL · checking public script '+(loaded+1));
+      const res=await fetch(url,{credentials:'omit',redirect:'error',signal:AbortSignal.timeout(15000)});
+      if(!res.ok)continue;
+      source=await res.text();
+      loaded++;
+    }catch{continue;}
+    meta.client??=source.match(/["'](AAAAA[A-Za-z0-9%_-]{60,240})["']/)?.[1];
+    for(const match of source.matchAll(/["']?queryId["']?\s*:\s*["']([\w-]{10,80})["']\s*,\s*["']?operationName["']?\s*:\s*["'](DeleteTweet|DeleteRetweet)["']/g))
+      meta[match[2]]=match[1];
+    for(const match of source.matchAll(/["']?operationName["']?\s*:\s*["'](DeleteTweet|DeleteRetweet)["']\s*,\s*["']?queryId["']?\s*:\s*["']([\w-]{10,80})["']/g))
+      meta[match[1]]=match[2];
+    if(meta.client&&operations.every(k=>meta[k]))return meta;
+  }
+  trace.write(`GraphQL · scripts read=${loaded} client found=${!!meta.client} missing operations=${operations.filter(k=>!meta[k]).join(', ')||'none'}`);
+  throw Error('GraphQL client metadata unavailable. Reload X or select Page controls. No deletion sent.');
+}
+async function setupGraph(tab,items){
+  trace.write('GraphQL · checking signed-in tab and locating X client metadata');
+  const deadline=Date.now()+15000;
+  while(!P.xURL((await B.tabs.get(tab)).url)){
+    if(stopped||Date.now()>=deadline)throw Error('X tab unavailable. No request sent.');
+    await sleep(300);
+  }
+  const {urls}=await message(tab,'graphSetup',{owner:cfg.username});
+  if(!urls?.length)throw Error('No X client scripts found. Reload the X tab and try again.');
+  const operations=[...new Set(items.map(r=>r.kind==='post'?'DeleteTweet':'DeleteRetweet'))];
+  const meta=await graphMetadata(urls,operations);
+  trace.write('GraphQL ready · '+operations.join(', '));
+  return meta;
+}
+async function executeRemoval(tab,item,nonce,meta=null,before=null){
   const entry={key:item.key,id:item.id,kind:item.kind,owner:cfg.username,at:Date.now(),state:'pending',runId};
-  trace.write('Popup ready · saving pending attempt before final click');
+  trace.write(meta?'GraphQL · saving pending attempt':'Popup ready · saving pending attempt before final click');
   log.push(entry);
   await B.storage.local.set({log});
   renderLog();
   try{
-    status(`Confirming ${item.id} and waiting for X to close the popup…`);
-    let result=await message(tab,'commit',{nonce});
+    status(meta?'GraphQL · submitting removal':`Confirming ${item.id} and waiting for X to close the popup…`);
+    if(meta&&stopped)throw Error('Stopped before GraphQL request. Use Recheck.');
+    let result=meta?await message(tab,'graphRemove',{item,owner:cfg.username,before,meta}):
+      await message(tab,'commit',{nonce});
+    if(meta&&(!result.submitted||!result.needsVerification))throw Error('Unknown GraphQL result. Use Recheck.');
     if(result.notSent===true&&result.blocked){
       // Only the explicit pre-click response can cancel a pending entry.
       // A lost response still requires read-only verification.
@@ -399,7 +496,7 @@ async function executeRemoval(tab,item,nonce){
       log=remaining;
       return result;
     }
-    if(result.clickSent!==true||result.closed!==true){
+    if(!meta&&(result.clickSent!==true||result.closed!==true)){
       throw Error('No confirmation that the popup closed. Inspect X and use Recheck.');
     }
     if(result.needsVerification)result=await verification(tab,item);
@@ -416,13 +513,15 @@ async function executeRemoval(tab,item,nonce){
 }
 
 async function run(){
+  pace=readPace();
+  const graph=$('method').value==='graphql';
   const desired=readCfg();
   if(JSON.stringify(desired)!==JSON.stringify(cfg))throw Error('Save configuration before starting a batch.');
   const data=await B.storage.local.get(['cfg','rows','reviewed','log','hold']);
   if(JSON.stringify({...defaults,...data.cfg})!==JSON.stringify(cfg)||JSON.stringify(data.rows||[])!==JSON.stringify(rows)||JSON.stringify(data.reviewed||[])!==JSON.stringify(reviewed))throw Error('Inventory changed in another dashboard; reload this page.');
   log=data.log||[];hold=data.hold||null;
   await checkHold();
-  if(P.budget(log,Date.now()).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
+  if(P.budget(log,Date.now(),pace).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
   const done=excludedAttempts();
   const available=P.classify(rows,cfg,reviewed).filter(r=>r.status==='eligible'&&!done.has(r.key));
   if(!available.length)throw Error('No remaining posts are ready to delete. Check the protected/review/attempted counts or discover more posts.');
@@ -431,10 +530,10 @@ async function run(){
   const retry=r=>latest.get(r.key)?.state==='requeued';
   const plan=available.filter(r=>useAll||selected.has(r.key)).sort((a,b)=>Number(retry(b))-Number(retry(a)));
   if(!plan.length)throw Error(`${available.length} posts are ready. Click Select all or choose All ready posts as the batch scope.`);
-  if(!P.budget(log,Date.now()).remaining)throw Error('Rolling 24-hour attempt limit reached.');
+  if(!P.budget(log,Date.now(),pace).remaining)throw Error('Rolling 24-hour attempt limit reached.');
   const before=cfg.allPosts?null:P.cutoff(cfg.before),each=$('each').checked;
-  const count=Math.min(5,plan.length,P.budget(log,Date.now()).remaining);
-  const scope=scopeText();
+  const count=Math.min(pace.batch,plan.length,P.budget(log,Date.now(),pace).remaining);
+  const scope=scopeText()+`\n${graph?'GraphQL':'Page controls'} · ${pace.interval}s minimum · ${pace.daily} per rolling 24h`;
   const repostNote=!cfg.allPosts&&plan.some(r=>r.kind==='repost')?'\nReposts included regardless of date.':'';
   const retryIds=plan.slice(0,count).filter(retry).map(r=>r.id);
   const retryNote=retryIds.length?'\nIncludes requeued IDs '+retryIds.join(', '):'';
@@ -446,38 +545,46 @@ async function run(){
   await markActive(tab);
   let attempts=0;
   try{
+    const meta=graph?await setupGraph(tab,plan.slice(0,count)):null;
     for(const item of plan){
       if(attempts>=count||stopped)break;
       await checkHold();
-      const budget=P.budget(log,Date.now());
+      const budget=P.budget(log,Date.now(),pace);
       if(!budget.remaining)break;
       if(budget.pending)throw Error('An earlier attempt needs a recheck.');
       trace.write(`Budget · ${budget.remaining} remaining · pause ${Math.ceil(budget.wait/1000)}s`);
       const end=Date.now()+budget.wait;
       while(!stopped&&Date.now()<end){
-        status(`Next attempt in ${Math.ceil((end-Date.now())/1000)}s · 60s minimum interval · ${attempts}/${count} attempted`);
+        status(`Next attempt in ${Math.ceil((end-Date.now())/1000)}s · ${pace.interval}s minimum interval · ${attempts}/${count} attempted`);
         await sleep(Math.min(1000,end-Date.now()));
         await checkHold();
       }
       if(stopped)break;
-      status(`Opening ${item.kind} ${item.id} · ${attempts+1}/${count}`);
-      await nav(tab,postURL(item));
-      await message(tab,'check',{owner:cfg.username,expectedId:item.id});
+      await markActive(tab);
+      let nonce;
+      if(!graph){
+        status(`Opening ${item.kind} ${item.id} · ${attempts+1}/${count}`);
+        await nav(tab,postURL(item));
+        await message(tab,'check',{owner:cfg.username,expectedId:item.id});
+      }else status(`GraphQL · ${item.kind} ${attempts+1}/${count}`);
       if(each)trace.write('Waiting for individual post approval');
       if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`))break;
       if(stopped)break;
-      trace.write('Account verified · checking foreground tab');
-      await foregroundPost(tab,item);
-      if(stopped)break;
-      status(`Opening the menu and waiting for confirmation · ${item.id}`);
-      const prep=await message(tab,'prepare',{item,owner:cfg.username,before});
-      if(stopped)break;
-      if(prep.blocked||prep.unavailable)return showBlocked(prep);
-      if(!prep.nonce)throw Error('Missing X tab response.');
+      if(!graph){
+        trace.write('Account verified · checking foreground tab');
+        await foregroundPost(tab,item);
+        if(stopped)break;
+        status(`Opening the menu and waiting for confirmation · ${item.id}`);
+        const prep=await message(tab,'prepare',{item,owner:cfg.username,before});
+        if(stopped)break;
+        if(prep.blocked||prep.unavailable)return showBlocked(prep);
+        if(!prep.nonce)throw Error('Missing X tab response.');
+        nonce=prep.nonce;
+      }
       await checkHold();
       if(stopped)break;
       attempts++;
-      const entry=await executeRemoval(tab,item,prep.nonce);
+      const entry=await executeRemoval(tab,item,nonce,meta,before);
       if(entry.notSent)return showBlocked(entry);
       if(entry.state==='still-present'){
         status(`Stopped · ${item.id} is still visible. Use Recheck to requeue it.`);
@@ -517,4 +624,4 @@ $('username').addEventListener('input',scheduleRefresh);
 if(B.tabs.onUpdated)B.tabs.onUpdated.addListener((id,change,tab)=>{if(id===tabId||P.discoveryKind(change.url||tab.url,P.handle($('username').value.trim())))scheduleRefresh();});
 if(B.tabs.onRemoved)B.tabs.onRemoved.addListener(id=>{if(id===tabId)scheduleRefresh();});
 if(B.tabs.onActivated)B.tabs.onActivated.addListener(scheduleRefresh);
-(async()=>{try{$('version').textContent=B.runtime?.getManifest?.().version||'';await reload();if(pageError(hold?.reason))hold=null;for(const k of configs)$(k).value=cfg[k];$('allPosts').checked=cfg.allPosts===true;await refresh();render();}catch(e){err(e);}})();
+(async()=>{try{$('version').textContent=B.runtime?.getManifest?.().version||'';await reload();applyPace((await B.storage.local.get('pacing')).pacing);if(pageError(hold?.reason))hold=null;for(const k of configs)$(k).value=cfg[k];$('allPosts').checked=cfg.allPosts===true;await refresh();render();}catch(e){err(e);}})();

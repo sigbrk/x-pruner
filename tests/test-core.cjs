@@ -46,3 +46,12 @@ test('blank cutoff includes undated and recent posts while protecting excluded c
   assert.deepEqual(row(posts,{...cfg,before:'',exclusions:'11111'}),['keep','keep','eligible','eligible']);
   for(const value of ['2026-02-30','2026-',' ',null])assert.throws(()=>P.cutoff(value));
 });
+
+test('changing pace retains previous attempts, rolling expiration and unresolved holds',()=>{
+  const now=1700000000000,pace=P.pacing({daily:2,batch:1,interval:120});
+  const log=[{at:now-86400000},{at:now-30000},{at:now-50000}];
+  assert.deepEqual(P.budget(log,now,pace),{remaining:0,wait:90000,pending:false});
+  assert.equal(P.budget(log,now,{...pace,daily:167}).remaining,165);
+  assert.ok(P.budget([...log,{at:now-86400001,state:'uncertain'}],now,pace).pending);
+  for(const batch of [0,1.1,NaN,Infinity,-1])assert.throws(()=>P.pacing({...pace,batch}));
+});

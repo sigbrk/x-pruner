@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.2.9'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.0'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -34,7 +34,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const prompts=[];
   let now=Date.now();
   class Clock extends Date{static now(){return now;}}
-  const context=vm.createContext({Date:Clock,setInterval:fn=>{tick=fn;return 1;},clearInterval:()=>{tick=null;},browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?((fn,ms=0)=>{now+=ms;fn();return 1;}):setTimeout,clearTimeout,console});
+  const context=vm.createContext({Date:Clock,AbortSignal,setInterval:fn=>{tick=fn;return 1;},clearInterval:()=>{tick=null;},browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?((fn,ms=0)=>{now+=ms;fn();return 1;}):setTimeout,clearTimeout,console});
   vm.runInContext(script,context);
   await new Promise(resolve=>setImmediate(resolve));
   return {el,calls,tabs,context,prompts,progress,advance(ms){now+=ms;tick?.();}};
@@ -468,4 +468,63 @@ test('countdown is visible between attempts and Home can open the next post dire
   assert.match(steps[1],/Next attempt in 59s · 60s minimum interval/);
   assert.match(steps.at(-1),/Next attempt in 1s/);
   assert.doesNotMatch(h.el('liveLog').textContent,/Next attempt in 59s/);
+});
+
+test('pace presets persist separately and invalid custom fields disable starting',async()=>{
+  const saved={cfg:savedCfg};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({})});
+  for(const [key,daily,days] of [['fast',334,30],['slow',167,60]]){
+    h.el('preset').value=key;
+    h.el('preset').onchange();
+    assert.equal(saved.pacing.daily,daily);
+    assert.equal(saved.pacing.batch,daily);
+    assert.match(h.el('estimate').textContent,new RegExp('~'+days+' days'));
+  }
+  h.el('interval').value='0';
+  h.el('interval').oninput();
+  assert.ok(h.el('run').disabled);
+  assert.equal(saved.pacing.interval,60);
+  h.el('interval').value='120';
+  h.el('interval').oninput();
+  assert.equal(saved.pacing.interval,120);
+  assert.equal(h.el('preset').value,'custom');
+});
+
+const graphPace={method:'graphql',interval:90,daily:3,batch:2};
+const mainJS='https://abs.twimg.com/responsive-web/client-web/main.123abc.js';
+const client='A'.repeat(85);
+test('GraphQL keeps original tab, observes custom pace and verifies every post separately',async()=>{
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1),readyPost(2),readyPost(3)]};
+  const sent=[];
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:m=>{
+    if(m.cmd==='graphSetup')return {urls:['https://invalid.test/main.js',mainJS]};
+    if(m.cmd==='graphRemove'){
+      sent.push(m.item.id);
+      assert.equal(saved.log.at(-1).state,'pending');
+      assert.equal(m.meta.DeleteTweet,'abcdefghijklmnop');
+      return {submitted:true,needsVerification:true};
+    }
+    if(m.cmd==='verifyRemoval')return {verified:true,unavailable:true};
+    throw Error(m.cmd);
+  }});
+  h.context.fetch=async(url,options)=>{
+    assert.equal(url,mainJS);
+    assert.equal(options.credentials,'omit');
+    return {ok:true,text:async()=>`"${client}";{queryId:"abcdefghijklmnop",operationName:"DeleteTweet"}`};
+  };
+  await h.el('run').onclick();
+  assert.deepEqual(sent,['10001','10002'],h.el('status').textContent);
+  assert.equal(saved.log[1].at-saved.log[0].at,90000);
+  assert.equal(h.calls.filter(c=>c[2]==='verifyRemoval').length,2);
+  assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3).length,0);
+  assert.ok(!JSON.stringify(saved).includes(client));
+  assert.ok(!h.el('liveLog').textContent.includes(client));
+});
+test('missing operation metadata blocks before logging an attempt',async()=>{
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1)]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:()=>({urls:[mainJS]})});
+  h.context.fetch=async()=>({ok:true,text:async()=>'"'+client+'"'});
+  await h.el('run').onclick();
+  assert.match(h.el('status').textContent,/metadata unavailable/);
+  assert.equal(saved.log,undefined);
 });

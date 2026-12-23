@@ -62,6 +62,11 @@ function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[
     else if(!id(r.id)){status='review';reason='Exact post ID missing';}
     else if(ex.length&&(unknownEx||!known(r))&&!yes.has(r.key)){status='review';reason='Verify outside every excluded thread';}
     return {...r,status,reason};});}
-function budget(log,now=Date.now()){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,30-recent.length),wait:Math.max(0,60000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:log.some(x=>x.state==='pending'||x.state==='uncertain')};}
-const api={id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
+function pacing({daily,interval,batch}){
+  if(![daily,interval,batch].every(n=>Number.isInteger(n)&&n>=1&&n<=86400))
+    throw Error('Enter whole numbers from 1 to 86400 for all pacing fields.');
+  return {daily,interval,batch};
+}
+function budget(log,now=Date.now(),{daily=30,interval=60}={}){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,daily-recent.length),wait:Math.max(0,interval*1000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:log.some(x=>x.state==='pending'||x.state==='uncertain')};}
+const api={id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget,pacing};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
 })(globalThis);

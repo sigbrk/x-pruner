@@ -453,6 +453,58 @@ async function commit(nonce){
   if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');
   return clickAndObserve(state.button,item,owner,state.dialog);
 }
+function clientScripts(){
+  const files=[...Array.from(document.scripts,s=>s.src),
+    ...performance.getEntriesByType('resource').map(r=>r.name)];
+  const priority=url=>/\/main\./.test(url)?0:/\/(?:api|vendor)\./.test(url)?1:2;
+  return [...new Set(files.filter(s=>/^https:\/\/abs\.twimg\.com\/responsive-web\/[\w-]+\/[\w.-]+\.js$/.test(s)))]
+    .sort((a,b)=>priority(a)-priority(b)).slice(0,12);
+}
+function csrf(){
+  const value=document.cookie.split(/;\s*/).find(c=>c.startsWith('ct0='))?.slice(4);
+  if(!value||!/^\w+$/.test(value))throw Error('X session unavailable. Sign in again.');
+  return value;
+}
+async function graphRemove({item,owner,before,meta}){
+  if(location.origin!=='https://x.com'||item.owner!==owner||!/^\d{5,25}$/.test(item.id)||
+      !['post','repost'].includes(item.kind))throw Error('Invalid GraphQL target.');
+  const repost=item.kind==='repost';
+  if(!repost&&item.author&&item.author!==owner)throw Error('Post ownership mismatch.');
+  if(!repost&&before!==null&&(!Number.isFinite(before)||!Number.isFinite(item.date)||item.date>=before||
+      (Number.isFinite(item.liveDate)&&item.liveDate>=before)))throw Error('GraphQL cutoff mismatch.');
+  const op=repost?'DeleteRetweet':'DeleteTweet';
+  const queryId=meta[op];
+  if(!/^[\w-]{10,80}$/.test(queryId||'')||!/^AAAAA[\w%-]{60,240}$/.test(meta.client))
+    throw Error('Invalid GraphQL metadata.');
+  await health(owner);
+  const variables=repost?{source_tweet_id:item.id,dark_request:false}:{tweet_id:item.id,dark_request:false};
+  const headers={'content-type':'application/json',authorization:'Bearer '+meta.client,
+    'x-csrf-token':csrf(),'x-twitter-active-user':'yes','x-twitter-auth-type':'OAuth2Session'};
+  report('GraphQL · sending '+op);
+  let response;
+  try{
+    response=await fetch('/i/api/graphql/'+queryId+'/'+op,{
+      method:'POST',credentials:'same-origin',redirect:'error',headers,
+      body:JSON.stringify({variables,queryId}),signal:AbortSignal.timeout(20000)
+    });
+  }catch{throw Error('GraphQL response lost. Use Recheck before continuing.');}
+  report('GraphQL · HTTP '+response.status);
+  if(!response.ok){
+    const reset=Number(response.headers.get('x-rate-limit-reset'))*1000;
+    const wait=response.status===429&&reset>Date.now()&&Number.isFinite(reset)?
+      ' Reset in '+Math.ceil((reset-Date.now())/60000)+' min.':'';
+    throw Error('GraphQL HTTP '+response.status+'.'+wait+' Use Recheck.');
+  }
+  const data=await response.json().catch(()=>null);
+  if(data?.errors?.length){
+    const code=Number(data.errors[0]?.code);
+    const reason=[88,226,326].includes(code)?' restriction':' error';
+    throw Error('GraphQL'+reason+(Number.isInteger(code)?' '+code:'')+'. Use Recheck.');
+  }
+  if(!data?.data)throw Error('GraphQL response missing data. Use Recheck.');
+  report('GraphQL · checking actual post state separately');
+  return {needsVerification:true,submitted:true};
+}
 B.runtime.onMessage.addListener(m=>{
   if(!m?.pruner)return;
   return (async()=>{
@@ -474,6 +526,12 @@ B.runtime.onMessage.addListener(m=>{
           await health(m.owner);
           window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));
           return {};
+        case 'graphSetup':
+          await health(m.owner,12000);
+          if(location.origin!=='https://x.com')throw Error('Open your profile on x.com.');
+          csrf();
+          return {urls:clientScripts()};
+        case 'graphRemove':return await graphRemove(m);
         case 'check':
           await health(m.owner,12000);
           if(m.expectedId&&!onStatus(m.expectedId))return {documentChanged:true};
