@@ -101,5 +101,13 @@ function createTrace(browser,el){
     const out=doc.getElementById('liveLog');
     out.scrollTop=out.scrollHeight;
   };
-  return {start,finish,write,countdown,beginRequest,endRequest};
+  function progress(done,total,detail){
+    for(const get of screens()){
+      get('progressTotal').textContent=`${done} of ${total} done · ${total-done} remaining`;
+      get('progressBar').max=total||1;
+      get('progressBar').value=done;
+      get('progressDetail').textContent=detail;
+    }
+  }
+  return {start,finish,write,countdown,beginRequest,endRequest,progress};
 }

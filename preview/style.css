@@ -10,4 +10,9 @@
 #liveLog{box-sizing:border-box;min-height:7rem;max-height:clamp(15rem,34vh,26rem);background:#8881;border:1px solid var(--line);border-radius:6px;padding:12px;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,monospace;overflow-anchor:none}
 .logWindow{padding:12px}
 .logWindow #tracePanel{margin:0;border:0}
-.logWindow #liveLog{height:calc(100vh - 145px);max-height:none}
+.logWindow #liveLog{height:calc(100vh - 245px);max-height:none}
+
+#progressPanel{padding:14px 0 6px;font-variant-numeric:tabular-nums}
+#progressTotal{font-size:18px}
+#progressBar{display:block;width:100%;height:10px;accent-color:#15996c;margin:8px 0}
+#progressDetail{font-size:14px}

@@ -107,7 +107,30 @@ for(const key of ['interval','daily','batch'])$(key).oninput=()=>{
   $('preset').value='custom';
   changePace();
 };
+// Count each eligible inventory key once, across batches and restarts.
+let progressKeys=new Set();
+function outcomeText(entry){
+  if(entry.state==='unavailable-after-attempt')return 'Done · post no longer available after removal';
+  if(entry.state==='confirmed')return entry.kind==='repost'?'Done · repost undone':'Done · deletion confirmed by X';
+  return entry.state+' '+(entry.note||'');
+}
+function renderProgress(){
+  let deleted=0,gone=0,reposts=0,waiting=0;
+  for(const entry of latestAttempts().values()){
+    if(!progressKeys.has(entry.key)||(entry.owner&&entry.owner!==cfg.username))continue;
+    if(entry.state==='confirmed'){
+      if(entry.kind==='repost')reposts++;else deleted++;
+    }else if(entry.state==='unavailable-after-attempt')gone++;
+    else if(entry.state!=='requeued')waiting++;
+  }
+  const done=deleted+gone+reposts;
+  const detail=`${deleted} confirmed deletion${deleted===1?"":"s"} · ${gone} now unavailable · ${reposts} repost${reposts===1?"":"s"} undone`+
+    (waiting?` · ${waiting} unresolved`:'');
+  trace.progress(done,progressKeys.size,detail);
+  return `${done} done · ${progressKeys.size-done} remaining`;
+}
 function renderLog(){
+  renderProgress();
   const budget=P.budget(log,Date.now(),pace);
   $('budget').textContent=`${budget.remaining} attempts remaining in rolling 24h. ${budget.wait?Math.ceil(budget.wait/1000)+'s until next attempt.':''}`;
   $('hold').textContent=hold?`Active hold since ${clock(hold.at)} · ${hold.reason}`:'';
@@ -118,15 +141,17 @@ function renderLog(){
   $('recheck').textContent=entry?`Recheck ${entry.id} and requeue if present`:'';
   $('recovery').textContent=entry?
     `${inRun(entry)?'Current run':'Previous attempt'} · ${clock(entry.at)} · ${entry.id} · ${entry.state==='still-present'?'still visible':'needs a fresh check'}`:'';
-  const line=l=>`${clock(l.at)} · ${l.key} · ${l.state} ${l.note||''}`;
+  const line=l=>`${clock(l.at)} · ${l.key} · ${outcomeText(l)}`;
   $('currentRun').textContent=runStart?`Run started ${clock(runStart)}\n`+log.filter(inRun).map(line).join('\n'):'';
   $('log').textContent=log.filter(e=>!inRun(e)).slice(-100).reverse().map(line).join('\n')||'No previous attempts.';
 }
 function render(){
   try{
     const attempted=excludedAttempts();
-    view=P.classify(rows,cfg,reviewed).map(r=>attempted.has(r.key)?{...r,status:'attempted',reason:'Previously attempted; not retried automatically'}:r);
-  }catch{view=[];}
+    const classified=P.classify(rows,cfg,reviewed);
+    progressKeys=new Set(classified.filter(r=>r.status==='eligible').map(r=>r.key));
+    view=classified.map(r=>attempted.has(r.key)?{...r,status:'attempted',reason:'Previously attempted; not retried automatically'}:r);
+  }catch{view=[];progressKeys.clear();}
   const ready=readyRows(),allowed=new Set(ready.map(r=>r.key));
   selected=new Set([...selected].filter(k=>allowed.has(k)));
   const included=allBatch()?ready.length:selected.size;
@@ -136,7 +161,7 @@ function render(){
   $('all').disabled=working||!ready.length;
   $('none').disabled=working||!included;
   $('batchSummary').textContent=allBatch()?`All ${ready.length} ready posts included — no selection needed.`:`${selected.size} of ${ready.length} ready posts individually selected.`;
-  $('batchMode').textContent=scopeText();
+  $('batchMode').textContent=scopeText()+(cfg.reposts==='all'?' Reposts included regardless of date.':'');
   updatePace();
   syncScopeControls();
   const type=$('filter').value;
@@ -456,7 +481,7 @@ async function recheck(){
       status(eligible?`Post ${item.id} is still visible. Requeued for the next batch.`:`Post ${item.id} is still visible. Current filters protect it.`);
     }else{
       await saveOutcome(entry,result);
-      status(`${item.id} · ${entry.note}. No deletion sent.`);
+      status(`${item.id} · ${outcomeText(entry)}. No deletion sent.`);
     }
   }catch(e){await stopHold(e.message);throw e;}
   finally{await B.storage.local.remove('activePrune');}
@@ -542,7 +567,7 @@ async function executeRemoval(tab,item,nonce,meta=null,before=null){
     }
     if(result.needsVerification)result=await verification(tab,item);
     await saveOutcome(entry,result);
-    trace.write('Result · '+entry.state+' · '+entry.note);
+    trace.write(outcomeText(entry)+' · '+renderProgress());
     selected.delete(item.key);
     return entry;
   }catch(e){
@@ -578,9 +603,8 @@ async function run(){
   const repostNote=!cfg.allPosts&&plan.some(r=>r.kind==='repost')?'\nReposts included regardless of date.':'';
   const retryIds=plan.slice(0,count).filter(retry).map(r=>r.id);
   const retryNote=retryIds.length?'\nIncludes requeued IDs '+retryIds.join(', '):'';
-  trace.write(`Plan · ${plan.length} queued · up to ${count} attempts · ${scope} · waiting for batch approval`);
-  if(!confirm(`Permanently remove up to ${count} of ${plan.length} ${useAll?'ready':'selected'} items from @${cfg.username}?\n${scope}${repostNote}${retryNote}`)){status('Batch cancelled. Nothing deleted.');return;}
-  trace.write('Approved · locating X tab');
+  trace.write(`Plan · ${plan.length} queued · up to ${count} attempts · ${scope}${repostNote}${retryNote}`);
+  trace.write('Starting batch · locating X tab');
   const tab=await chosen(true);
   trace.write('Selected X tab '+tab);
   await markActive(tab);
@@ -633,7 +657,7 @@ async function run(){
       }
       await checkHold();
     }
-    status(`${stopped?'Stopped':'Batch ended'} · ${attempts} removal attempts. See current run for results.`);
+    status(`${stopped?'Stopped':'Batch ended'} · ${attempts} attempts this batch · ${renderProgress()} across matching items.`);
   }catch(e){await stopHold(e.message);throw e;}
   finally{await B.storage.local.remove('activePrune');}
 }
