@@ -36,10 +36,16 @@ The dashboard is an extension tab; `core.js` plans locally from saved configurat
 
 ## Validation / limitations
 
-- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 64 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
+- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 66 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
 - `python3 tests/test-page.py` — 11 offline simulated X DOM checks in Chromium using synthetic pages with no external navigation. For this optional test, install Python Playwright and run `python3 -m playwright install chromium`; alternatively set `CHROMIUM_PATH` to an installed Chromium executable. They are not required for installing or using the add-on.
 - The live X UI and actual Firefox installation have not been tested in this environment. X selectors may change. If the script stops, do not weaken safety checks merely to make it continue. The browser fixture tests are not evidence of live compatibility, completeness, or account safety.
 - No permanent signing, no automatic thread reconstruction from live conversation pages, no guarantee of discovering all historical reposts/posts. A live repost timestamp cannot be independently verified, hence the skip/all modes only.
+
+## Version 1.2.9
+
+The live log shows a countdown during the 60-second minimum interval. The interval starts when the attempt is recorded just before confirmation. Verification uses part of that time. Loading and preparing the next post may add time. The batch tracks the cleanup tab by ID and can open the next post from Home without revisiting the profile.
+
+**Live log → Copy log** masks post IDs, URLs, @handles and the configured username when it appears on its own. Current run and attempt history still show post IDs locally.
 
 ## Version 1.2.8
 

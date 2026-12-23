@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.2.8'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.2.9'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -426,4 +426,46 @@ test('fresh archive import works with only a handle and no cutoff or override',a
   assert.equal(saved.cfg.allPosts,false);
   await h.el('run').onclick();
   assert.match(h.prompts[0],/All dates · No thread exclusions/);
+});
+
+test('Copy log masks a bare username, @handles, URLs and IDs even in browser errors',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+    if(cmd==='check')return {};
+    throw Error('ALIce @bob https://x.com/carol/status/123456 post_543210');
+  }});
+  await h.el('run').onclick();
+  let copied;
+  h.context.navigator.clipboard={writeText:async text=>{copied=text;}};
+  await h.el('copyTrace').onclick();
+  assert.match(copied,/\[account\] \[account\] \[URL\] post_\[ID\]/);
+  assert.doesNotMatch(copied,/alice|bob|carol|123456|543210|10001/i);
+});
+
+test('countdown is visible between attempts and Home can open the next post directly',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd,item})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit'){
+      h.tabs[0].url='https://x.com/home';
+      return {clickSent:true,closed:true,verified:true};
+    }
+    throw Error('Unexpected '+cmd);
+  }});
+  const steps=[];
+  const delay=h.context.setTimeout;
+  h.context.setTimeout=(fn,ms)=>{
+    if(ms===1000)steps.push(h.el('liveStep').textContent);
+    return delay(fn,ms);
+  };
+  await h.el('run').onclick();
+  assert.deepEqual(h.calls.filter(c=>c[0]==='update').map(c=>[c[1],c[2].url]),[
+    [3,ownTab.url+'/status/10001'],[3,ownTab.url+'/status/10002']
+  ]);
+  assert.equal(h.tabs[0].url,'https://x.com/home');
+  assert.equal(saved.log[1].at-saved.log[0].at,60000);
+  assert.match(steps[1],/Next attempt in 59s · 60s minimum interval/);
+  assert.match(steps.at(-1),/Next attempt in 1s/);
+  assert.doesNotMatch(h.el('liveLog').textContent,/Next attempt in 59s/);
 });

@@ -4,9 +4,16 @@ function createTrace(browser,el){
   const lines=[];
   let active=false,started=0,last=0,step='',timer,viewer,serial=0,request=null;
   const version=browser.runtime?.getManifest?.().version||'dev';
-  const sanitize=value=>String(value).replace(/(?:https?|moz-extension):\/\/\S+/gi,'[URL]')
-    .replace(/@[a-z0-9_]+/ig,'[account]').replace(/\b\d{5,}\b/g,'[ID]')
-    .replace(/[\r\n\t]+/g,' ').slice(0,450);
+  function sanitize(value){
+    let text=String(value).replace(/(?:https?|moz-extension):\/\/\S+/gi,'[URL]')
+      .replace(/@[a-z0-9_]+/ig,'[account]').replace(/\d{5,}/g,'[ID]');
+    // Also cover a bare configured handle in browser or extension errors.
+    const handle=el('username').value.trim().replace(/^@/,'');
+    if(/^[a-z0-9_]{1,15}$/i.test(handle)){
+      text=text.replace(new RegExp('\\b'+handle+'\\b','gi'),'[account]');
+    }
+    return text.replace(/[\r\n\t]+/g,' ').slice(0,450);
+  }
   function screens(){
     const views=[el];
     try{if(viewer&&!viewer.closed&&viewer.document.getElementById('liveLog'))views.push(id=>viewer.document.getElementById(id));}
@@ -25,6 +32,11 @@ function createTrace(browser,el){
       out.textContent=lines.join('\n');
       if(follow)out.scrollTop=out.scrollHeight;
     }
+  }
+  function countdown(message){
+    if(!active)return;
+    step=sanitize(message);last=Date.now();
+    draw(false);
   }
   function write(message,source='dashboard'){
     if(!active)return;
@@ -89,5 +101,5 @@ function createTrace(browser,el){
     const out=doc.getElementById('liveLog');
     out.scrollTop=out.scrollHeight;
   };
-  return {start,finish,write,beginRequest,endRequest};
+  return {start,finish,write,countdown,beginRequest,endRequest};
 }

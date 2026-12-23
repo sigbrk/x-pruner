@@ -4,8 +4,9 @@ const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:fals
 const trace=createTrace(B,$);
 const status=s=>{
   $('status').textContent=s;
-  const countdown=s.match(/^Waiting (\d+)s/);
+  const countdown=s.match(/^Next attempt in (\d+)s/);
   if(!countdown||Number(countdown[1])%10===0||Number(countdown[1])<=3)trace.write(s);
+  else trace.countdown(s);
 };const err=e=>status('Stopped: '+(e.message||e));
 const configs=['username','before','reposts','exclusions'];
 function readBefore(){
@@ -454,7 +455,7 @@ async function run(){
       trace.write(`Budget · ${budget.remaining} remaining · pause ${Math.ceil(budget.wait/1000)}s`);
       const end=Date.now()+budget.wait;
       while(!stopped&&Date.now()<end){
-        status(`Waiting ${Math.ceil((end-Date.now())/1000)}s · ${attempts}/${count} attempted`);
+        status(`Next attempt in ${Math.ceil((end-Date.now())/1000)}s · 60s minimum interval · ${attempts}/${count} attempted`);
         await sleep(Math.min(1000,end-Date.now()));
         await checkHold();
       }
