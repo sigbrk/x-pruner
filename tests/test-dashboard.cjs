@@ -75,7 +75,7 @@ test('13 ready posts are included automatically, and no individual review or sel
   assert.match(h.el('batchSummary').textContent,/All 13 ready posts included/);
   assert.equal(h.el('all').textContent,'Select all (13)');
   assert.equal(h.el('rows').children[0].children[0].children[0].checked,true);
-  h.el('approval').value='DELETE @alice';await h.el('run').onclick();
+  await h.el('run').onclick();
   assert.match(h.prompts[0],/up to 5 of 13 ready items/);
   assert.match(h.el('status').textContent,/Batch cancelled/);
   assert.equal(h.calls.length,0);
@@ -93,7 +93,7 @@ test('previously attempted posts are not counted as ready or included in all',as
   assert.match(h.el('counts').textContent,/1 ready to delete/);
   assert.match(h.el('counts').textContent,/1 already attempted/);
   assert.equal(h.el('rows').children.length,1);
-  h.el('approval').value='DELETE @alice';await h.el('run').onclick();
+  await h.el('run').onclick();
   assert.match(h.prompts[0],/up to 1 of 1 ready items/);
 });
 test('delete-all mode ignores dates and thread exclusions, displays its scope and searches without a cutoff',async()=>{
@@ -101,13 +101,20 @@ test('delete-all mode ignores dates and thread exclusions, displays its scope an
   assert.equal(h.el('allPosts').checked,true);
   assert.match(h.el('counts').textContent,/3 ready to delete/);
   assert.match(h.el('batchMode').textContent,/cutoff and thread exclusions ignored/);
-  h.el('approval').value='DELETE @alice';await h.el('run').onclick();assert.match(h.prompts[0],/All dates and threads/);
+  await h.el('run').onclick();assert.match(h.prompts[0],/All dates and threads/);
   await h.el('openSearch').onclick();assert.equal(new URL(h.calls[0][1].url).searchParams.get('q'),'from:alice');
 });
 test('explicit manual selection remains respected',async()=>{
   const h=await setup([ownTab],{saved:{cfg:savedCfg,rows:[readyPost(1),readyPost(2)]},locks:true});
   h.el('none').onclick();
-  h.el('approval').value='DELETE @alice';await h.el('run').onclick();assert.match(h.el('status').textContent,/2 posts are ready/);assert.equal(h.prompts.length,0);
+  await h.el('run').onclick();assert.match(h.el('status').textContent,/2 posts are ready/);assert.equal(h.prompts.length,0);
   const check=h.el('rows').children[0].children[0].children[0];check.checked=true;check.handlers.change();
   await h.el('run').onclick();assert.match(h.prompts[0],/up to 1 of 1 selected items/);
+});
+
+test('reposts require no extra approval checkbox; date exception is in the single confirmation',async()=>{
+  const h=await setup([ownTab],{saved:{cfg:{...savedCfg,reposts:'all'},rows:[{id:'12345',key:'r:12345',kind:'repost',date:null,owner:'alice',author:'bob',live:true}]},locks:true});
+  await h.el('run').onclick();
+  assert.equal(h.prompts.length,1);assert.match(h.prompts[0],/Reposts included regardless of date/);
+  assert.match(h.el('status').textContent,/Batch cancelled/);assert.equal(h.calls.length,0);
 });

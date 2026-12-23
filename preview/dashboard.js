@@ -1,6 +1,6 @@
 'use strict';
 const B=globalThis.browser||globalThis.chrome,P=Pruner,$=x=>document.getElementById(x),sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:false};let cfg={...defaults},rows=[],reviewed=[],selected=new Set(),log=[],hold=null,working=false,stopped=false,page=0,view=[],tabId=null,lastTarget=null,tabOwner=null;
+const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:false};const missingKeys=new Set();let cfg={...defaults},rows=[],reviewed=[],selected=new Set(),log=[],hold=null,working=false,stopped=false,page=0,view=[],tabId=null,lastTarget=null,tabOwner=null;
 const status=s=>$('status').textContent=s;const err=e=>status('Stopped: '+(e.message||e));
 const configs=['username','before','reposts','exclusions'];
 function readCfg(){return {username:P.handle($('username').value.trim()),before:$('before').value,reposts:$('reposts').value,exclusions:$('exclusions').value,allPosts:$('allPosts').checked};}
@@ -13,12 +13,12 @@ function syncScopeControls(){
 function render(){
   try{
     const attempted=new Set(log.map(l=>l.key));
-    view=P.classify(rows,cfg,reviewed).map(r=>attempted.has(r.key)?{...r,status:'attempted',reason:'Previously attempted; not retried automatically'}:r);
+    view=P.classify(rows,cfg,reviewed).map(r=>attempted.has(r.key)?{...r,status:'attempted',reason:'Previously attempted; not retried automatically'}:missingKeys.has(r.key)&&r.status==='eligible'?{...r,status:'unavailable',reason:'Not found this session; scan again or reload to retry'}:r);
   }catch{view=[];}
   const ready=readyRows(),allowed=new Set(ready.map(r=>r.key));
   selected=new Set([...selected].filter(k=>allowed.has(k)));
   const included=allBatch()?ready.length:selected.size;
-  const counts=[`${ready.length} ready to delete`,`${view.filter(r=>r.status==='review').length} needs review`,`${view.filter(r=>r.status==='keep').length} protected / skipped`,`${view.filter(r=>r.status==='attempted').length} already attempted`];
+  const counts=[`${ready.length} ready to delete`,`${view.filter(r=>r.status==='review').length} needs review`,`${view.filter(r=>r.status==='keep').length} protected / skipped`,`${view.filter(r=>r.status==='attempted').length} already attempted`,`${view.filter(r=>r.status==='unavailable').length} not found`];
   $('counts').textContent=`${rows.length} discovered · ${counts.join(' · ')} · ${included} included in batch queue`;
   $('all').textContent=`Select all (${ready.length})`;
   $('all').disabled=working||!ready.length;
@@ -41,7 +41,7 @@ function render(){
       render();
     });
     const toggle=document.createElement('label');toggle.className='entry-toggle';toggle.append(check);entry.append(toggle);
-    const body=document.createElement('div');const title=document.createElement('p');const labels={eligible:'Ready to delete',review:'Needs review',keep:'Protected / skipped',attempted:'Already attempted'};
+    const body=document.createElement('div');const title=document.createElement('p');const labels={eligible:'Ready to delete',review:'Needs review',keep:'Protected / skipped',attempted:'Already attempted',unavailable:'Not found'};
     title.textContent=`${r.kind==='repost'?'Repost':'Post/reply'} · ${r.date==null?'Date unknown':new Date(r.date).toISOString().slice(0,10)} · ${labels[r.status]}`;body.append(title);
     const t=document.createElement('p');t.textContent=r.text||'(No text captured)';body.append(t);
     if(r.id){const a=document.createElement('a');a.href=`https://x.com/i/web/status/${r.id}`;a.target='_blank';a.rel='noreferrer';a.textContent=r.id;body.append(a);}
@@ -100,9 +100,9 @@ async function task(fn,{stateful=true}={}){
     else throw Error('Web Locks unavailable; cannot safely coordinate extension windows.');
   }catch(e){err(e);}finally{working=false;controls.forEach(e=>e.disabled=false);render();}
 }
-async function scan(more){await save();const tab=await chosen();tabId=tab;await markActive(tab);try{for(let i=0;i<(more?10:1)&&!stopped;i++){const result=await message(tab,'scan',{owner:cfg.username,reposts:cfg.reposts});rows=P.mergeRows(rows,result.rows);await persist();status(`Discovered ${rows.length} unique records · screen ${i+1}/${more?10:1}`);if(more&&i<9&&!stopped){await message(tab,'scroll',{owner:cfg.username});await sleep(2000);}}}catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');}render();}
+async function scan(more){await save();missingKeys.clear();const tab=await chosen();tabId=tab;await markActive(tab);try{for(let i=0;i<(more?10:1)&&!stopped;i++){const result=await message(tab,'scan',{owner:cfg.username,reposts:cfg.reposts});rows=P.mergeRows(rows,result.rows);await persist();status(`Discovered ${rows.length} unique records · screen ${i+1}/${more?10:1}`);if(more&&i<9&&!stopped){await message(tab,'scroll',{owner:cfg.username});await sleep(2000);}}}catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');}render();}
 async function browseCollect(){
-  await save();const tab=await chosen();tabId=tab;await markActive(tab);
+  await save();missingKeys.clear();const tab=await chosen();tabId=tab;await markActive(tab);
   let reason='10-minute collection limit';
   try{
     const initial=await B.tabs.get(tab);const originalURL=initial.url;
@@ -131,22 +131,22 @@ async function run(){
   if(JSON.stringify({...defaults,...data.cfg})!==JSON.stringify(cfg)||JSON.stringify(data.rows||[])!==JSON.stringify(rows)||JSON.stringify(data.reviewed||[])!==JSON.stringify(reviewed))throw Error('Inventory changed in another dashboard; reload this page.');
   log=data.log||[];hold=data.hold||null;await checkHold();
   if(P.budget(log).pending)throw Error('Resolve uncertain attempts first.');
-  if($('approval').value.trim()!==`DELETE @${cfg.username}`)throw Error('Type the exact account approval.');
   const done=new Set(log.map(l=>l.key));
-  const available=P.classify(rows,cfg,reviewed).filter(r=>r.status==='eligible'&&!done.has(r.key));
-  if(!available.length)throw Error('No remaining posts are ready to delete. Check the protected/review/attempted counts or discover more posts.');
+  const available=P.classify(rows,cfg,reviewed).filter(r=>r.status==='eligible'&&!done.has(r.key)&&!missingKeys.has(r.key));
+  if(!available.length)throw Error('No remaining posts are ready to delete. Check the protected/review/attempted/not-found counts or discover more posts.');
   const useAll=allBatch();
   const plan=available.filter(r=>useAll||selected.has(r.key));
   if(!plan.length)throw Error(`${available.length} posts are ready. Click Select all or choose All ready posts as the batch scope.`);
   if(!P.budget(log).remaining)throw Error('Rolling 24-hour attempt limit reached.');
-  if(plan.some(r=>r.kind==='repost')&&!$('repostAck').checked)throw Error('Acknowledge the repost date exception.');
   const tab=await chosen(true),before=cfg.allPosts?null:P.cutoff(cfg.before),each=$('each').checked;tabId=tab;
   const count=Math.min(5,plan.length,P.budget(log).remaining);
-  const scope=cfg.allPosts?'All dates and threads (previous exclusions ignored).':'Saved cutoff and thread exclusions apply.';
-  if(!confirm(`Permanently remove up to ${count} of ${plan.length} ${useAll?'ready':'selected'} items from @${cfg.username}?\n${scope}`)){status('Batch cancelled. Nothing deleted.');return;}
-await markActive(tab);try{for(const item of plan.slice(0,5)){if(stopped)break;await checkHold();const b=P.budget(log);if(!b.remaining)break;if(b.pending)throw Error('Unresolved pending attempt.');if(b.wait){status(`Waiting ${Math.ceil(b.wait/1000)} seconds before next action. Stop is available.`);const end=Date.now()+b.wait;while(Date.now()<end&&!stopped){await sleep(Math.min(1000,end-Date.now()));await checkHold();}}if(stopped)break;
-status(`Opening ${item.kind} ${item.id}…`);await nav(tab,`https://x.com/i/web/status/${item.id}`);await message(tab,'check',{owner:cfg.username});if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`))break;if(stopped)break;await checkHold();const prep=await message(tab,'prepare',{item,owner:cfg.username,before});if(stopped)break;await checkHold();const entry={key:item.key,id:item.id,kind:item.kind,at:Date.now(),state:'pending'};await record(entry);try{const result=await message(tab,'commit',{nonce:prep.nonce});if(!result.verified)throw Error('Deletion not verified.');entry.state='confirmed';await B.storage.local.set({log});selected.delete(item.key);status(`Confirmed removal: ${item.id}`);}catch(e){entry.state='uncertain';entry.note=e.message;await B.storage.local.set({log});throw e;}await checkHold();}
-status(stopped?'Stopped. Inspect X for any open confirmation dialog.':'Batch ended. Inspect the attempt log.');}catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');$('approval').value='';render();}}
+  const scope=cfg.allPosts?'All dates and threads (previous exclusions ignored).':'Saved cutoff and thread exclusions apply to authored posts.';
+  const repostNote=!cfg.allPosts&&plan.some(r=>r.kind==='repost')?'\nReposts included regardless of date.':'';
+  if(!confirm(`Permanently remove up to ${count} of ${plan.length} ${useAll?'ready':'selected'} items from @${cfg.username}?\n${scope}${repostNote}`)){status('Batch cancelled. Nothing deleted.');return;}
+const unavailable=[];let attempts=0;
+await markActive(tab);try{for(const item of plan){if(attempts>=count||unavailable.length>=5)break;if(stopped)break;await checkHold();const b=P.budget(log);if(!b.remaining)break;if(b.pending)throw Error('Unresolved pending attempt.');if(b.wait){status(`Waiting ${Math.ceil(b.wait/1000)} seconds before next action. Stop is available.`);const end=Date.now()+b.wait;while(Date.now()<end&&!stopped){await sleep(Math.min(1000,end-Date.now()));await checkHold();}}if(stopped)break;
+status(`Opening ${item.kind} ${item.id}…`);await nav(tab,`https://x.com/${item.kind==='post'?cfg.username:item.author&&/^[a-z0-9_]{1,15}$/i.test(item.author)?item.author:'i/web'}/status/${item.id}`);await message(tab,'check',{owner:cfg.username});if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`))break;if(stopped)break;await checkHold();const prep=await message(tab,'prepare',{item,owner:cfg.username,before});if(stopped)break;if(prep.unavailable){unavailable.push(item.id);missingKeys.add(item.key);status(prep.unavailable);continue;}await checkHold();const entry={key:item.key,id:item.id,kind:item.kind,at:Date.now(),state:'pending'};await record(entry);attempts++;try{const result=await message(tab,'commit',{nonce:prep.nonce});if(!result.verified)throw Error('Deletion not verified.');entry.state='confirmed';await B.storage.local.set({log});selected.delete(item.key);status(`Confirmed removal: ${item.id}`);}catch(e){entry.state='uncertain';entry.note=e.message;await B.storage.local.set({log});throw e;}await checkHold();}
+status(stopped?'Stopped. Inspect X for any open confirmation dialog.':`Batch ended: ${attempts} removal attempts.${unavailable.length?' Post not found (no action taken): '+unavailable.join(', ')+'.':''}`);}catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');render();}}
 function openView(kind){return task(async()=>{
   const owner=inputOwner();
   const search=kind==='search';
@@ -166,7 +166,7 @@ function openView(kind){return task(async()=>{
   $('tabMatch').textContent=`Matched @${owner} · ${search?'search':'profile'}`;
   status('X opened. Wait for results, then return to this dashboard and scan.');
 },{stateful:false});}
-$('save').onclick=()=>task(save);$('refresh').onclick=()=>task(refresh,{stateful:false});$('openSearch').onclick=()=>openView('search');$('openProfile').onclick=()=>openView('profile');$('scan').onclick=()=>task(()=>scan(false));$('scanMore').onclick=()=>task(()=>scan(true));$('browse').onclick=()=>task(browseCollect);$('import').onclick=()=>task(importArchive);$('stop').onclick=$('stop2').onclick=()=>{stopped=true;status('Stop requested. An in-flight action may finish.');};$('all').onclick=()=>{selected=new Set(readyRows().map(r=>r.key));$('batchScope').value='all';render();};$('none').onclick=()=>{selected.clear();$('batchScope').value='selected';render();};$('batchScope').onchange=()=>{render();};$('allPosts').onchange=syncScopeControls;$('filter').onchange=()=>{page=0;render();};$('prev').onclick=()=>{page--;render();};$('next').onclick=()=>{page++;render();};$('run').onclick=()=>task(run);$('export').onclick=()=>{const blob=new Blob([JSON.stringify({config:cfg,inventory:view,batchScope:allBatch()?'all':'selected',selected:allBatch()?readyRows().map(r=>r.key):[...selected]},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='x-pruner-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};$('ack').onclick=()=>task(async()=>{if(!confirm('Have you manually checked X and confirmed there are no account restrictions or challenges?'))return;await B.storage.local.remove('hold');hold=null;render();status('Local hold acknowledged.');});$('resolve').onclick=()=>task(async()=>{if(!confirm('Have you individually inspected every uncertain post? They will never be retried automatically.'))return;const d=await B.storage.local.get('log');log=d.log||[];for(const l of log)if(['pending','uncertain'].includes(l.state))l.state='reviewed-no-retry';await B.storage.local.set({log});render();});$('clear').onclick=()=>task(async()=>{if(!confirm('Clear all discovered posts and manual thread reviews? Attempt history and hold remain.'))return;rows=[];reviewed=[];selected.clear();await persist();render();});
+$('save').onclick=()=>task(save);$('refresh').onclick=()=>task(refresh,{stateful:false});$('openSearch').onclick=()=>openView('search');$('openProfile').onclick=()=>openView('profile');$('scan').onclick=()=>task(()=>scan(false));$('scanMore').onclick=()=>task(()=>scan(true));$('browse').onclick=()=>task(browseCollect);$('import').onclick=()=>task(importArchive);$('stop').onclick=$('stop2').onclick=()=>{stopped=true;status('Stop requested. An in-flight action may finish.');};$('all').onclick=()=>{selected=new Set(readyRows().map(r=>r.key));$('batchScope').value='all';render();};$('none').onclick=()=>{selected.clear();$('batchScope').value='selected';render();};$('batchScope').onchange=()=>{render();};$('allPosts').onchange=syncScopeControls;$('filter').onchange=()=>{page=0;render();};$('prev').onclick=()=>{page--;render();};$('next').onclick=()=>{page++;render();};$('run').onclick=()=>task(run);$('export').onclick=()=>{const blob=new Blob([JSON.stringify({config:cfg,inventory:view,batchScope:allBatch()?'all':'selected',selected:allBatch()?readyRows().map(r=>r.key):[...selected]},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='x-pruner-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};$('ack').onclick=()=>task(async()=>{if(!confirm('Have you manually checked X and confirmed there are no account restrictions or challenges?'))return;await B.storage.local.remove('hold');hold=null;render();status('Local hold acknowledged.');});$('resolve').onclick=()=>task(async()=>{if(!confirm('Have you individually inspected every uncertain post? They will never be retried automatically.'))return;const d=await B.storage.local.get('log');log=d.log||[];for(const l of log)if(['pending','uncertain'].includes(l.state))l.state='reviewed-no-retry';await B.storage.local.set({log});render();});$('clear').onclick=()=>task(async()=>{if(!confirm('Clear all discovered posts and manual thread reviews? Attempt history and hold remain.'))return;rows=[];reviewed=[];selected.clear();missingKeys.clear();await persist();render();});
 B.storage.onChanged.addListener((changes,area)=>{if(area==='local'&&changes.hold){hold=changes.hold.newValue||null;if(hold&&working){stopped=true;status('Safety hold: '+hold.reason);}}});
 let refreshTimer;
 function scheduleRefresh(){clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>{if(!working)refresh().catch(err);},150);}

@@ -9,40 +9,59 @@ const txt=e=>(e.innerText||e.textContent||'').trim();
 const test=(s,root=document)=>qs(`[data-testid="${s}"]`,root);
 function identity(){const a=one(test('AppTabBar_Profile_Link'),'signed-in profile link');const m=new URL(a.href||a.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i);if(!m)throw Error('Cannot identify signed-in X account.');return m[1].toLowerCase();}
 async function health(owner){if(!['x.com','twitter.com'].includes(location.hostname)||!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Wrong site/account.');if(/\/(?:account\/access|i\/flow|challenge|login)(?:\/|$)/i.test(location.pathname))throw Error('Login or account challenge detected.');if(qs('iframe[src*="captcha"], iframe[src*="arkoselabs"], iframe[src*="challenge"]').length)throw Error('Challenge detected.');if(qs('[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid="toast"]').some(e=>/rate limit|temporarily (?:restricted|locked|limited)|account (?:is |has been )?(?:suspended|locked)|verify (?:that )?you are human|unusual activity|try again later|something went wrong/i.test(txt(e))))throw Error('X warning or restriction detected.');const {hold}=await B.storage.local.get('hold');if(hold)throw Error(hold.reason);if(identity()!==owner)throw Error('Signed-in account does not match configuration.');}
-function cardInfo(a){
-  // Only the outer post's own timestamp and author, not quoted/nested posts.
-  const names=test('User-Name',a).filter(e=>e.closest('article')===a);if(!names.length)return null;
-  const primary=names[0];const times=qs('time[datetime]',primary).filter(t=>t.closest('article')===a);
-  if(times.length!==1)return null;const time=times[0], link=time.closest('a[href]');if(!link)return null;
-  const u=new URL(link.href,location.origin);if(!['x.com','twitter.com'].includes(u.hostname))return null;
-  const m=u.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{5,25})(?:\/|$)/i);if(!m)return null;
-  const date=Date.parse(time.getAttribute('datetime'));if(!Number.isFinite(date))return null;
-  const author=m[1].toLowerCase();const usernames=qs('a[href]',primary).some(x=>new URL(x.href,location.origin).pathname.toLowerCase()===`/${author}`);if(!usernames)return null;
-  const postText=test('tweetText',a).filter(x=>x.closest('article')===a)[0];return {id:m[2],author,date,text:(postText?txt(postText):'').slice(0,350),a};
+// Exclude quote/embedded cards and body links, even when X renders them inside
+// the outer article rather than as a nested article.
+function outer(e,a){const embedded=e.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), [data-testid="tweetText"]');return e.closest('article')===a&&(!embedded||embedded===a||!a.contains(embedded));}
+function permalink(link){if(!link)return null;const u=new URL(link.href,location.origin);if(!['x.com','twitter.com'].includes(u.hostname))return null;const m=u.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{5,25})\/?$/i);return m?{author:m[1].toLowerCase(),id:m[2]}:null;}
+function snowflakeDate(id){if(!/^\d{15,25}$/.test(id))return null;const date=Number((BigInt(id)>>22n)+1288834974657n);return Number.isSafeInteger(date)&&date>=1288834974657&&date<=Date.now()?date:null;}
+function cardInfo(a,detailId=null){
+  const names=test('User-Name',a).filter(e=>outer(e,a));if(!names.length)return null;
+  const primary=names[0];const times=qs('time[datetime]',primary).filter(t=>outer(t,a));
+  const profileLinks=qs('a[href]',primary).filter(e=>outer(e,a)).map(e=>new URL(e.href,location.origin)).filter(u=>['x.com','twitter.com'].includes(u.hostname));
+  const ownsHeader=author=>profileLinks.some(u=>u.pathname.toLowerCase().replace(/\/$/,'')===`/${author}`);
+  let post,date;
+  if(detailId){
+    // The exact outer permalink and author identify the post; the date does not.
+    // Reject another post's outer timestamp even if it happens to link to this ID.
+    const headerPosts=times.map(t=>permalink(t.closest('a[href]'))).filter(Boolean);
+    if(headerPosts.some(p=>p.id!==detailId))return null;
+    const links=qs('a[href]',a).filter(e=>outer(e,a)).map(link=>({link,post:permalink(link)})).filter(({post})=>post?.id===detailId&&ownsHeader(post.author));
+    if(!links.length||new Set(links.map(x=>x.post.author)).size!==1)return null;
+    const match=links.find(x=>qs('time[datetime]',x.link).length)||links[0];post=match.post;const time=qs('time[datetime]',match.link)[0];
+    date=time?Date.parse(time.getAttribute('datetime')):null;
+    if(!Number.isFinite(date))date=snowflakeDate(post.id);
+  }else if(times.length===1){
+    post=permalink(times[0].closest('a[href]'));date=Date.parse(times[0].getAttribute('datetime'));
+    if(!post||!ownsHeader(post.author))return null;
+    if(!Number.isFinite(date))date=snowflakeDate(post.id);
+  }else return null;
+  const postText=test('tweetText',a).filter(x=>x.closest('article')===a)[0];return {...post,date,text:(postText?txt(postText):'').slice(0,350),a};
 }
-const cards=()=>test('tweet').filter(a=>a.tagName==='ARTICLE').map(cardInfo).filter(Boolean);
+const cards=(detailId=null)=>test('tweet').filter(a=>a.tagName==='ARTICLE').map(a=>cardInfo(a,detailId)).filter(Boolean);
 function scanPage(owner,reposts){const path=location.pathname.toLowerCase();const isProfile=path===`/${owner}`||path===`/${owner}/with_replies`;const query=new URLSearchParams(location.search).get('q')||'';const isSearch=path==='/search'&&query.toLowerCase().split(/\s+/).includes('from:'+owner);if(!isProfile&&!isSearch)throw Error('Open your own profile, Replies, or the configured old-post search.');const out=[];for(const c of cards()){
   const social=test('socialContext',c.a).map(txt);const isRepost=isProfile&&social.some(s=>/^you (?:reposted|retweeted)$/i.test(s))&&test('unretweet',c.a).length===1;
   if(isRepost){if(reposts==='all')out.push({key:'r:'+c.id,id:c.id,kind:'repost',date:null,owner,author:c.author,text:c.text,live:true,archive:false});continue;}
   if(c.author!==owner||social.some(s=>/reposted|retweeted/i.test(s)))continue;
   out.push({key:'p:'+c.id,id:c.id,kind:'post',date:c.date,liveDate:c.date,owner,author:c.author,text:c.text,live:true,archive:false});
 }return out;}
-function target(item,owner,before){const path=location.pathname.match(/\/status\/(\d+)(?:\/|$)/);if(path?.[1]!==item.id)throw Error('Unexpected post page.');const c=one(cards().filter(c=>c.id===item.id),'exact post');if(item.kind==='post'){
+function target(item,owner,before){const path=location.pathname.match(/\/status\/(\d+)(?:\/|$)/);if(path?.[1]!==item.id)throw Error('Unexpected post page.');const matches=cards(item.id).filter(c=>c.id===item.id);if(!matches.length)return null;const c=one(matches,'exact post');if(item.kind==='post'){
   if(c.author!==owner)throw Error('Post ownership mismatch.');
   // An explicit null cutoff is only sent for the user's all-posts mode.
   // Missing/invalid cutoff values never silently disable date protection.
-  if(before!==null&&(!Number.isFinite(before)||!Number.isFinite(item.date)||c.date>=before||Math.abs(c.date-item.date)>=1000))throw Error('Post timestamp or cutoff mismatch.');
+  if(before!==null&&(!Number.isFinite(before)||!Number.isFinite(item.date)||!Number.isFinite(c.date)||c.date>=before||Math.abs(c.date-item.date)>=1000))throw Error('Post timestamp or cutoff mismatch.');
 }if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
+async function waitTarget(item,owner,before,ms=15000){const end=Date.now()+ms;do{await health(owner);const c=target(item,owner,before);if(c)return c;await sleep(250);}while(Date.now()<end);return null;}
+function requireTarget(item,owner,before){const c=target(item,owner,before);if(!c)throw Error(`Exact post ${item.id} disappeared after preparation.`);return c;}
 async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;while(Date.now()<end){try{const v=fn();if(v)return v;}catch(e){last=e;}await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
 let prepared=null;
-async function prepare(item,owner,before){prepared=null;await health(owner);const c=target(item,owner,before);if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');if(item.kind==='repost'){
+async function prepare(item,owner,before){prepared=null;const c=await waitTarget(item,owner,before);if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');if(item.kind==='repost'){
   one(test('unretweet',c.a),'existing repost button').click();const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
 }else{
   one(test('caret',c.a),'post action menu').click();const del=await waitFor(()=>one(qs('[role="menuitem"]').filter(e=>/^delete$/i.test(txt(e))),'Delete menu item'));del.click();await waitFor(()=>one(test('confirmationSheetConfirm'),'delete confirmation'));
 }await health(owner);const nonce=crypto.randomUUID();prepared={nonce,item,owner,before};return {nonce};}
-async function commit(nonce){const p=prepared;prepared=null;if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');const {item,owner,before}=p;await health(owner);const c=target(item,owner,before);
+async function commit(nonce){const p=prepared;prepared=null;if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');const {item,owner,before}=p;await health(owner);const c=requireTarget(item,owner,before);
 if(item.kind==='repost'){
-  one(test('unretweet',c.a),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');b.click();await waitFor(()=>{const x=target(item,owner,before);return !test('unretweet',x.a).length&&test('retweet',x.a).length===1;});
+  one(test('unretweet',c.a),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');b.click();await waitFor(()=>{const x=requireTarget(item,owner,before);return !test('unretweet',x.a).length&&test('retweet',x.a).length===1;});
 }else{
   const b=one(test('confirmationSheetConfirm'),'delete confirmation');const d=b.closest('[role="dialog"], [role="alertdialog"]');if(!d||!/^delete$/i.test(txt(b))||!/delete (?:this |your )?(?:post|tweet)/i.test(txt(d)))throw Error('Unexpected confirmation text.');if(test('toast').some(e=>/(?:post|tweet) (?:was )?deleted/i.test(txt(e))))throw Error('Stale success toast; wait for it to disappear.');b.click();await waitFor(()=>test('toast').some(e=>/(?:your (?:post|tweet) was deleted|(?:post|tweet) deleted|successfully deleted)/i.test(txt(e))));
 }await health(owner);return {verified:true};}

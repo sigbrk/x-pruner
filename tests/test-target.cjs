@@ -1,0 +1,52 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const fs=require('node:fs');
+const path=require('node:path');
+const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare};})();');
+const old=Date.parse('2021-01-01T00:00:00Z');
+const snowflake=String((BigInt(old)-1288834974657n)<<22n);
+function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted=false,missing=false,delay=false}={}){
+  const node=(tag,attrs={},children=[])=>{
+    const n={tagName:tag,attrs,children,parent:null,href:attrs.href,textContent:'',getClientRects:()=>[1],getAttribute:k=>attrs[k]??null,contains:e=>e===n||children.some(c=>c.contains(e))};
+    children.forEach(c=>c.parent=n);
+    const matches=(e,sel)=>sel.split(',').some(raw=>{
+      const s=raw.trim(),m=s.match(/^([a-z]+)?(?:\[([\w-]+)(?:="([^"]+)")?\])?(?::not\(a\))?$/);
+      return m&&(!m[1]||e.tagName===m[1].toUpperCase())&&(!m[2]||m[2] in e.attrs&&(m[3]===undefined||e.attrs[m[2]]===m[3]))&&(!s.endsWith(':not(a)')||e.tagName!=='A');
+    });
+    n.closest=sel=>{for(let e=n;e;e=e.parent)if(matches(e,sel))return e;return null;};
+    n.querySelectorAll=sel=>children.flatMap(c=>[...(matches(c,sel)?[c]:[]),...c.querySelectorAll(sel)]);
+    return n;
+  };
+  const a=(href,children=[])=>node('A',{href:'https://x.com'+href},children);
+  const profile=node('A',{'data-testid':'AppTabBar_Profile_Link',href:'https://x.com/alice'});
+  const name=node('DIV',{'data-testid':'User-Name'},[a('/'+author),...(headerId?[a('/'+author+'/status/'+headerId,[node('TIME',{datetime:headerDate})])]:[])]);
+  const link=a('/'+author+'/status/'+id);
+  const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link]);
+  let visible=!missing&&!delay;
+  const document={querySelectorAll:sel=>node('DIV',{},visible?[profile,article]:[profile]).querySelectorAll(sel)};
+  let clock=old;
+  class FakeDate extends Date{static now(){return clock;}}
+  const context=vm.createContext({document,location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({})}},runtime:{onMessage:{addListener(){}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
+  vm.runInContext(source,context);
+  return {lookup:context.lookup,item:{id,kind:'post',author,date:old}};
+}
+test('full purge matches exact ID and author with no timestamp element',()=>{
+  const {lookup,item}=fixture();assert.equal(lookup.target(item,'alice',null).id,item.id);
+});
+test('detail permalink outside header works with filtered mode using snowflake date',()=>{
+  const {lookup,item}=fixture({id:snowflake});assert.equal(lookup.target(item,'alice',old+1000).id,item.id);
+  assert.throws(()=>lookup.target(item,'alice',old),/cutoff mismatch/);
+});
+test('quoted target or different outer post must not be identified',()=>{
+  for(const opts of [{quoted:true},{headerId:'99999',headerDate:'2021-01-01T00:00:00Z'}]){
+    const {lookup,item}=fixture(opts);assert.equal(lookup.target(item,'alice',null),null);
+  }
+});
+test('different owner rejected even in full purge',()=>{
+  const {lookup,item}=fixture({author:'bob'});assert.throws(()=>lookup.target(item,'alice',null),/ownership mismatch/);
+});
+test('waits for late rendering and never clicks an absent target',async()=>{
+  const delayed=fixture({delay:true});assert.equal((await delayed.lookup.waitTarget(delayed.item,'alice',null)).id,delayed.item.id);
+  const missing=fixture({missing:true});const result=await missing.lookup.prepare(missing.item,'alice',null);assert.match(result.unavailable,/no action taken/);
+});
