@@ -247,6 +247,9 @@ async function openStatus(tab,url,foreground=false){
     await B.tabs.update(tab,{...(navigate?{url}:{}),...(foreground?{active:true}:{})});
   }
   if(foreground&&!current.active)await B.windows.update(current.windowId,{focused:true});
+  await waitForStatus(tab,id);
+}
+async function waitForStatus(tab,id){
   const deadline=Date.now()+25000;
   let last='',nextReport=0;
   while(Date.now()<deadline){
@@ -344,28 +347,66 @@ function postURL(item){
   const author=item.kind==='post'?cfg.username:/^[a-z0-9_]{1,15}$/i.test(item.author||'')?item.author:'i/web';
   return `https://x.com/${author}/status/${item.id}`;
 }
-// Verification has no navigation rights over the tab used for deletion.
-// Use an inactive tab for one read, then discard only the tab we created.
-async function readFreshStatus(source,item){
-  const options={active:false,url:'about:blank'};
-  if(source!=null)options.windowId=(await B.tabs.get(source)).windowId;
-  const probe=await B.tabs.create(options);
+// Never navigate the source tab during verification. Duplicating a profile
+// keeps the read in its Firefox container without requesting cookie access.
+class ProbeLost extends Error {}
+async function readFreshStatus(source,item,alternate=false){
+  const url=postURL(item);
+  const origin=source==null?P.pickDiscoveryTab(await xTabs(),cfg.username,tabId):
+    await B.tabs.get(source).catch(()=>null);
+  const duplicate=!alternate&&B.tabs.duplicate&&origin&&P.discoveryKind(origin.url,cfg.username);
+  const options={active:false,url};
+  if(origin)options.windowId=origin.windowId;
+  let probe;
+  if(duplicate){
+    try{probe=await B.tabs.duplicate(origin.id,{active:false});}
+    catch{trace.write('Profile duplication unavailable · opening post directly');}
+  }
+  const copied=!!probe;
+  if(!probe)probe=await B.tabs.create(options);
+  if(!Number.isInteger(probe?.id)||probe.id===origin?.id)throw Error('No independent verification tab. Use Recheck.');
   try{
     await B.storage.local.set({activePrune:{tabId:source,verifyTabId:probe.id,started:Date.now()}});
     await checkHold();
     if(stopped)throw Error('Stopped by user.');
-    trace.write('Read-only verification in background tab '+probe.id);
-    await openStatus(probe.id,postURL(item));
+    trace.write(`Read-only verification in background tab ${probe.id} · ${copied?'profile copy':'direct URL'}`);
+    if(copied){
+      const copy=await B.tabs.get(probe.id);
+      if(copy.active||copy.url!==origin.url)throw new ProbeLost('Profile copy changed before navigation.');
+      await B.tabs.update(probe.id,{url});
+    }
+    await waitForStatus(probe.id,item.id);
     if(stopped)throw Error('Stopped by user.');
     const result=await message(probe.id,'verifyRemoval',{item,owner:cfg.username,expectedId:item.id});
     await checkHold();
     return result;
+  }catch(e){
+    if(/invalid tab id|no tab with id|tab (?:was |has been )?closed/i.test(e.message)){
+      throw new ProbeLost(`Verification tab ${probe.id} closed or was replaced.`);
+    }
+    throw e;
   }finally{
     const current=await B.tabs.get(probe.id).catch(()=>null);
-    if(current&&!current.active&&(current.url==='about:blank'||P.sameStatusPage(current.url,item.id))){
+    if(current&&!current.active&&(current.url==='about:blank'||P.sameStatusPage(current.url,item.id)||
+        (copied&&current.url===origin.url))){
       await B.tabs.remove(probe.id).catch(()=>{});
     }
     if(source!=null)await markActive(source);
+  }
+}
+async function readWithRecovery(tab,item){
+  try{return await readFreshStatus(tab,item);}
+  catch(e){
+    if(!(e instanceof ProbeLost))throw e;
+    trace.write(e.message+' Retrying only the read in a fresh tab.');
+    await sleep(500);
+    await checkHold();
+    if(stopped)throw Error('Stopped by user.');
+    try{return await readFreshStatus(tab,item,true);}
+    catch(next){
+      if(!(next instanceof ProbeLost))throw next;
+      throw Error('Verification tab disappeared twice. Use Recheck. No second deletion sent.');
+    }
   }
 }
 async function verification(tab,item,{checks=2}={}){
@@ -377,7 +418,7 @@ async function verification(tab,item,{checks=2}={}){
     await checkHold();
     status(`Checking ${item.id} · read-only ${i+1}/${checks}`);
     try{
-      result=await readFreshStatus(tab,item);
+      result=await readWithRecovery(tab,item);
       if(result.verified)return result;
       if(!result.present)throw Error(`Could not verify ${item.id}. No clear result.`);
     }catch(e){

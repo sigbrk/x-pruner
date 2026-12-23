@@ -48,10 +48,14 @@ The dashboard plans from the local inventory. In DOM mode the content script use
 
 ## Validation / limitations
 
-- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 73 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
+- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 76 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
 - `python3 tests/test-page.py` — 11 offline simulated X DOM checks in Chromium using synthetic pages with no external navigation. For this optional test, install Python Playwright and run `python3 -m playwright install chromium`; alternatively set `CHROMIUM_PATH` to an installed Chromium executable. They are not required for installing or using the add-on.
 - The live X UI and actual Firefox installation have not been tested in this environment. X selectors may change. If the script stops, do not weaken safety checks merely to make it continue. The browser fixture tests are not evidence of live compatibility, completeness, or account safety.
 - No permanent signing, no automatic thread reconstruction from live conversation pages, no guarantee of discovering all historical reposts/posts. A live repost timestamp cannot be independently verified, hence the skip/all modes only.
+
+## Version 1.3.1
+
+Verification uses an inactive copy of the matching profile, replies or search tab when available. Otherwise it opens the post directly. If Firefox closes or replaces the verification tab, only the read is retried once. Use **Recheck** for interrupted attempts from earlier builds. If the post is still present, Recheck returns it to the queue for a future approved batch.
 
 ## Version 1.2.9
 

@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.0'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.1'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -527,4 +527,60 @@ test('missing operation metadata blocks before logging an attempt',async()=>{
   await h.el('run').onclick();
   assert.match(h.el('status').textContent,/metadata unavailable/);
   assert.equal(saved.log,undefined);
+});
+
+function simulateProfileCopy(h){
+  const tabs=h.context.browser.tabs;
+  tabs.duplicate=async(id,options)=>{
+    h.calls.push(['duplicate',id,options.active]);
+    const copy={...h.tabs.find(t=>t.id===id),id:799,active:options.active};
+    h.tabs.push(copy);
+    return copy;
+  };
+}
+test('GraphQL verification recovers from Invalid tab ID after navigation without repeating the mutation',async()=>{
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1)]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:m=>{
+    if(m.cmd==='graphSetup')return {urls:[mainJS]};
+    if(m.cmd==='graphRemove')return {submitted:true,needsVerification:true};
+    if(m.cmd==='verifyRemoval')return {verified:true,unavailable:true};
+    throw Error(m.cmd);
+  }});
+  h.context.fetch=async()=>({ok:true,text:async()=>`"${client}";{queryId:"abcdefghijklmnop",operationName:"DeleteTweet"}`});
+  simulateProfileCopy(h);
+  const tabs=h.context.browser.tabs,get=tabs.get;
+  let polls=0;
+  tabs.get=async id=>{
+    if(id===799&&++polls>=3)throw Error('Invalid tab ID: 799');
+    if(id===799&&polls===2)return {url:ownTab.url,status:'loading'};
+    return get(id);
+  };
+  await h.el('run').onclick();
+  assert.equal(saved.log[0].state,'unavailable-after-attempt',h.el('status').textContent);
+  assert.equal(h.calls.filter(c=>c[2]==='graphRemove').length,1);
+  assert.deepEqual(h.calls.find(c=>c[0]==='duplicate'),['duplicate',3,false]);
+  assert.equal(h.calls.find(c=>c[0]==='create')[1].url,ownTab.url+'/status/10001');
+  assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3).length,0);
+  assert.match(h.el('liveLog').textContent,/Retrying only the read/);
+});
+test('Recheck repairs a previous invalid-tab attempt in a profile copy with no writes to X',async()=>{
+  const entry={...attempt('10002','uncertain'),note:'Invalid tab ID: 799'};
+  const saved={cfg:savedCfg,rows:[readyPost(2)],log:[entry]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({verified:true,unavailable:true})});
+  simulateProfileCopy(h);
+  await h.el('recheck').onclick();
+  assert.equal(entry.state,'unavailable-after-attempt');
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message'),[['message',799,'verifyRemoval']]);
+  assert.equal(h.tabs.length,1);
+  assert.equal(h.tabs[0].url,ownTab.url);
+});
+test('two disappearing verification tabs preserve uncertainty and stop',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(2)],log:[attempt('10002','uncertain')]};
+  const h=await setup([],{saved,locks:true,removalMock:()=>({})});
+  h.context.browser.tabs.get=async id=>{throw Error('Invalid tab ID: '+id);};
+  await h.el('recheck').onclick();
+  assert.equal(saved.log[0].state,'uncertain');
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,2);
+  assert.equal(h.calls.filter(c=>c[0]==='message').length,0);
+  assert.match(h.el('status').textContent,/disappeared twice/);
 });
