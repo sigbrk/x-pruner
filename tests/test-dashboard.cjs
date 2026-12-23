@@ -28,7 +28,9 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
     windows:{update:async(id,changes)=>calls.push(['focus',id,changes])}
   };
   const prompts=[];
-  const context=vm.createContext({browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?(fn)=>{fn();return 1;}:setTimeout,clearTimeout,console});
+  let now=Date.now();
+  class Clock extends Date{static now(){return now;}}
+  const context=vm.createContext({Date:Clock,browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?((fn,ms=0)=>{now+=ms;fn();return 1;}):setTimeout,clearTimeout,console});
   vm.runInContext(script,context);
   await new Promise(resolve=>setImmediate(resolve));
   return {el,calls,tabs,context,prompts};
@@ -157,4 +159,134 @@ test('inactive X tab gets one foreground selector retry without skipping or repe
   await h.el('run').onclick();
   assert.equal(saved.log.length,1);assert.equal(saved.log[0].state,'confirmed');
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','prepare','commit']);
+});
+
+function attempt(id='10002',state='reviewed-no-retry'){
+  return {key:'p:'+id,id,kind:'post',at:Date.now()-120000,state,note:`Could not verify ${id}: post still present. No automatic retry.`};
+}
+test('second post visible on stale read is checked twice, never deleted twice',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)]};
+  let checks=0;
+  const committed=[];
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd,item,nonce})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit'){
+      committed.push(nonce);
+      return nonce==='10002'?{needsVerification:true}:{verified:true};
+    }
+    if(cmd==='verifyRemoval'){
+      assert.equal(item.id,'10002');
+      return ++checks===1?{present:true}:{verified:true,unavailable:true};
+    }
+  }});
+  await h.el('run').onclick();
+  assert.deepEqual(committed,['10001','10002','10003']);
+  assert.equal(checks,2);
+  assert.ok(saved.log[1].at-saved.log[0].at>=60000);
+  assert.equal(saved.log[1].state,'unavailable-after-attempt');
+  assert.equal(saved.hold,undefined);
+});
+test('still present stops before post three and no selector hold is persisted',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd,item,nonce})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit')return nonce==='10001'?{verified:true}:undefined;
+    if(cmd==='verifyRemoval')return {present:true};
+  }});
+  await h.el('run').onclick();
+  assert.equal(saved.log.length,2);
+  assert.equal(saved.log[1].state,'still-present');
+  assert.equal(saved.hold,undefined);
+  assert.match(h.el('status').textContent,/10002 is still visible/);
+  assert.equal(h.el('recheck').hidden,false);
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,2);
+});
+test('legacy reviewed-no-retry and matching stale hold recover across dashboard restart',async()=>{
+  const old=attempt();
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)],log:[{...attempt('10001','confirmed'),note:'posted'},old],hold:{at:old.at,reason:old.note}};
+  const h=await setup([],{saved,locks:true,confirmations:[true],removalMock:({cmd,item,nonce})=>{
+    if(cmd==='verifyRemoval')return {present:true};
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit')return {verified:true};
+  }});
+  assert.equal(h.el('hold').textContent,'');
+  assert.match(h.el('recovery').textContent,/Previous attempt/);
+  assert.match(h.el('recheck').textContent,/10002/);
+  await h.el('recheck').onclick();
+  assert.equal(saved.hold,undefined);
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,0);
+  assert.equal(saved.log[1].state,'requeued');
+  assert.equal(saved.log.length,2);
+  assert.equal(P.budget(saved.log).remaining,28);
+  await h.el('run').onclick();
+  assert.match(h.prompts[0],/requeued IDs 10002/);
+  assert.equal(saved.log[2].id,'10002');
+  assert.equal(saved.log[3].id,'10003');
+  assert.doesNotMatch(h.el('currentRun').textContent,/10001|Could not verify/);
+  assert.match(h.el('log').textContent,/10001/);
+  assert.equal(h.el('recheck').hidden,true);
+});
+test('recovery of a gone post sends no click, and respects active restrictions',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(2)],log:[attempt('10002','uncertain')],hold:{at:Date.now(),reason:'X returned HTTP 429.'}};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>cmd==='verifyRemoval'?{verified:true,unavailable:true}:{}});
+  await h.el('recheck').onclick();
+  assert.match(h.el('hold').textContent,/Active hold since .*429/);
+  assert.equal(h.calls.length,0);
+  delete saved.hold;
+  await h.el('recheck').onclick();
+  assert.equal(saved.log[0].state,'unavailable-after-attempt');
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,0);
+  assert.equal(h.el('recheck').hidden,true);
+});
+test('new run clears old diagnostics and history stays separate even when cancelled',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],log:[attempt('10002','confirmed')]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[false]});
+  h.el('selectorPanel').hidden=false;h.el('selectorDetails').textContent='last failure';h.el('historyPanel').open=true;
+  await h.el('run').onclick();
+  assert.equal(h.el('selectorPanel').hidden,true);
+  assert.equal(h.el('selectorDetails').textContent,'');
+  assert.equal(h.el('historyPanel').open,false);
+  assert.doesNotMatch(h.el('currentRun').textContent,/10002|failure/);
+  assert.match(h.el('log').textContent,/10002/);
+});
+
+test('same-URL verification waits for reload completion even when the old tab says complete',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  let completed=false,listener,polls=0;
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:'n'};
+    if(cmd==='commit')throw Error('page closed message channel');
+    if(cmd==='verifyRemoval'){
+      assert.equal(completed,true);
+      return {verified:true,unavailable:true};
+    }
+  }});
+  const tabs=h.context.browser.tabs;
+  tabs.onUpdated={addListener(fn){listener=fn;},removeListener(fn){assert.equal(fn,listener);listener=null;}};
+  const get=tabs.get;
+  tabs.get=async id=>{
+    if(listener&&++polls===3){completed=true;listener(id,{status:'complete'});}
+    return get(id);
+  };
+  await h.el('run').onclick();
+  assert.equal(saved.log[0].state,'unavailable-after-attempt');
+  assert.equal(polls,3);
+  assert.equal(listener,null);
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,1);
+});
+test('rechecking cannot override exclusions or bypass manual selection',async()=>{
+  const row=readyPost(2);
+  const saved={cfg:{...savedCfg,exclusions:row.id},rows:[row],log:[attempt()]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({present:true})});
+  h.el('none').onclick();
+  await h.el('recheck').onclick();
+  assert.match(h.el('status').textContent,/filters protect/);
+  assert.match(h.el('counts').textContent,/0 ready to delete/);
+  await h.el('run').onclick();
+  assert.equal(h.prompts.length,0);
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,0);
 });

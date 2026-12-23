@@ -27,16 +27,41 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const makeButtons=specs=>specs.map(attrs=>node('BUTTON',attrs));
   const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link,...makeButtons(buttons),...(quoteButtons.length?[node('DIV',{'role':'link'},makeButtons(quoteButtons))]:[])]);
   const cell=node('DIV',{'data-testid':cellTestId},[article,...makeButtons(cellButtons),...(otherArticle?[node('ARTICLE',{},[])]:[])]);
-  let visible=!missing&&!delay;
+  let visible=!missing&&!delay,clicks=0,dispatch,observer;
+  let overlay=null;
+  function connectMenu({flash=false}={}){
+    const button=article.querySelectorAll('button')[0];
+    button.click=()=>{
+      const del=node('BUTTON',{role:'menuitem',text:'Delete'});
+      overlay=node('DIV',{role:'menu'},[del]);
+      del.click=()=>{
+        const confirm=node('BUTTON',{'data-testid':'confirmationSheetConfirm',text:'Delete'});
+        overlay=node('DIV',{role:'dialog',text:'Delete post?'},[confirm]);
+        confirm.click=()=>{
+          clicks++;visible=false;overlay=null;
+          if(flash){
+            overlay=node('DIV',{'data-testid':'toast',text:'Your post was deleted.'});
+            observer?.();
+            overlay=null;
+          }
+        };
+      };
+    };
+  }
+  class Watcher{
+    constructor(fn){this.fn=fn;}
+    observe(){observer=this.fn;}
+    disconnect(){observer=null;}
+  }
   const toastNode=toast?node('DIV',{'data-testid':'toast',text:toast}):null;
   const noticeNode=notice?node('SPAN',{text:notice}):null;
   const quoteNode=quotedNotice?node('ARTICLE',{},[node('SPAN',{text:quotedNotice})]):null;
-  const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[])]).querySelectorAll(sel)};
+  const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[]),...(overlay?[overlay]:[])]).querySelectorAll(sel)};
   let clock=old;
   class FakeDate extends Date{static now(){return clock;}}
-  const context=vm.createContext({document,location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(){}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
+  const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(fn){dispatch=fn;}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
   vm.runInContext(source,context);
-  return {lookup:context.lookup,item:{id,kind:'post',author,date:old}};
+  return {connectMenu,clicks:()=>clicks,send:(cmd,data)=>dispatch({pruner:true,cmd,...data}),lookup:context.lookup,item:{id,kind:'post',author,date:old}};
 }
 test('full purge matches exact ID and author with no timestamp element',()=>{
   const {lookup,item}=fixture();assert.equal(lookup.target(item,'alice',null).id,item.id);
@@ -69,7 +94,7 @@ test('missing toast triggers read-only verification, not an error or another cli
 test('fresh verification requires an explicit unavailable state outside quoted posts',async()=>{
   const good=fixture({missing:true,notice:'This Post is unavailable.'});
   const result=await good.lookup.observeRemoval(good.item,'alice',true,500);assert.equal(result.verified,true);assert.equal(result.unavailable,true);
-  for(const options of [{missing:true},{missing:true,quotedNotice:'This Post is unavailable.'},{notice:'This Post is unavailable.'}]){
+  for(const options of [{missing:true},{missing:true,quotedNotice:'This Post is unavailable.'}]){
     const {lookup,item}=fixture(options);await assert.rejects(()=>lookup.observeRemoval(item,'alice',true,500),/Could not verify/);
   }
 });
@@ -99,5 +124,32 @@ test('missing or ambiguous action controls block the batch, without skipping or 
     assert.match(result.blocked,/selector matched [02] controls/);
     assert.equal(result.unavailable,undefined);
     assert.ok(Array.isArray(result.diagnostics));
+  }
+});
+
+test('a matching live post takes precedence over an unrelated unavailable notice',async()=>{
+  const {lookup,item}=fixture({notice:'This Post is unavailable.'});
+  const result=await lookup.observeRemoval(item,'alice',true,500);
+  assert.equal(result.present,true);
+  assert.equal(result.verified,undefined);
+});
+test('a page-level missing-page message with search suggestion is recognized',async()=>{
+  const {lookup,item}=fixture({missing:true,notice:'Hmm…this page doesn’t exist. Try searching for something else.'});
+  const result=await lookup.observeRemoval(item,'alice',true,500);
+  assert.equal(result.unavailable,true);
+});
+
+test('full content-script path captures a transient toast and consumes each nonce once',async()=>{
+  for(const flash of [true,false]){
+    const h=fixture({buttons:[{'aria-label':'More','data-testid':'caret',role:'button','aria-haspopup':'menu'}]});
+    h.connectMenu({flash});
+    const prep=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+    assert.ok(prep.nonce,prep.error);
+    assert.equal(h.clicks(),0);
+    const result=await h.send('commit',{nonce:prep.nonce});
+    if(flash)assert.equal(result.verified,true,result.error);
+    else assert.equal(result.needsVerification,true,result.error);
+    const again=await h.send('commit',{nonce:prep.nonce});
+    assert.match(again.error,/stale/);assert.equal(h.clicks(),1);
   }
 });

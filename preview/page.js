@@ -8,7 +8,18 @@ const one=(arr,label)=>{if(arr.length!==1)throw Error(`Expected exactly one ${la
 const txt=e=>(e.innerText||e.textContent||'').trim();
 const test=(s,root=document)=>qs(`[data-testid="${s}"]`,root);
 function identity(){const a=one(test('AppTabBar_Profile_Link'),'signed-in profile link');const m=new URL(a.href||a.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i);if(!m)throw Error('Cannot identify signed-in X account.');return m[1].toLowerCase();}
-async function health(owner){if(!['x.com','twitter.com'].includes(location.hostname)||!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Wrong site/account.');if(/\/(?:account\/access|i\/flow|challenge|login)(?:\/|$)/i.test(location.pathname))throw Error('Login or account challenge detected.');if(qs('iframe[src*="captcha"], iframe[src*="arkoselabs"], iframe[src*="challenge"]').length)throw Error('Challenge detected.');if(qs('[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid="toast"]').some(e=>/rate limit|temporarily (?:restricted|locked|limited)|account (?:is |has been )?(?:suspended|locked)|verify (?:that )?you are human|unusual activity|try again later|something went wrong/i.test(txt(e))))throw Error('X warning or restriction detected.');const {hold}=await B.storage.local.get('hold');if(hold)throw Error(hold.reason);if(identity()!==owner)throw Error('Signed-in account does not match configuration.');}
+async function checkWarnings(owner){if(!['x.com','twitter.com'].includes(location.hostname)||!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Wrong site/account.');if(/\/(?:account\/access|i\/flow|challenge|login)(?:\/|$)/i.test(location.pathname))throw Error('Login or account challenge detected.');if(qs('iframe[src*="captcha"], iframe[src*="arkoselabs"], iframe[src*="challenge"]').length)throw Error('Challenge detected.');if(qs('[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid="toast"]').some(e=>/rate limit|temporarily (?:restricted|locked|limited)|account (?:is |has been )?(?:suspended|locked)|verify (?:that )?you are human|unusual activity|try again later|something went wrong/i.test(txt(e))))throw Error('X warning or restriction detected.');const {hold}=await B.storage.local.get('hold');if(hold)throw Error(hold.reason); }
+async function health(owner,waitMs=0){
+  const deadline=Date.now()+waitMs;
+  do{
+    await checkWarnings(owner);
+    if(test('AppTabBar_Profile_Link').length||Date.now()>=deadline){
+      if(identity()!==owner)throw Error('Signed-in account does not match configuration.');
+      return;
+    }
+    await sleep(250);
+  }while(true);
+}
 // Exclude quote/embedded cards and body links, even when X renders them inside
 // the outer article rather than as a nested article.
 function outer(e,a){const embedded=e.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), [data-testid="tweetText"]');return e.closest('article')===a&&(!embedded||embedded===a||!a.contains(embedded));}
@@ -54,32 +65,69 @@ async function waitTarget(item,owner,before,ms=15000){const end=Date.now()+ms;do
 function requireTarget(item,owner,before){const c=target(item,owner,before);if(!c)throw Error(`Exact post ${item.id} disappeared after preparation.`);return c;}
 async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;while(Date.now()<end){try{const v=fn();if(v)return v;}catch(e){last=e;}await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
 function deletionToast(){
-  return qs('[data-testid="toast"],[role="status"],[role="alert"]').some(e=>/^(?:your )?(?:post|tweet) (?:(?:was|has been|is) )?(?:successfully )?deleted[.!]?$/i.test(txt(e))||/^(?:successfully deleted (?:your |the )?(?:post|tweet)|(?:post|tweet) deletion successful)[.!]?$/i.test(txt(e)));
+  const success=/^(?:(?:your |the )?(?:post|tweet) (?:(?:was|has been|is) )?(?:successfully )?deleted(?: successfully)?|successfully deleted (?:your |the )?(?:post|tweet)|(?:post|tweet) deletion successful)[.!]?$/i;
+  return qs('[data-testid="toast"],[role="status"],[role="alert"]').some(e=>
+    !e.closest('article')&&[e,...qs('span',e)].some(n=>success.test(txt(n).replace(/\s+/g,' '))));
 }
 function onStatus(id){return location.pathname.match(/^\/(?:[a-z0-9_]{1,15}|i\/web)\/status\/(\d+)\/?$/i)?.[1]===id;}
 function unavailableNotice(){
-  // Only explicit notices in the primary column, not quoted posts or replies.
-  return qs('[data-testid="primaryColumn"] [data-testid="emptyState"], [data-testid="primaryColumn"] [data-testid="error-detail"], [data-testid="primaryColumn"] span').some(e=>!e.closest('article,[role="link"]')&&/^(?:this (?:post|tweet) (?:is (?:unavailable|no longer available)|(?:was|has been) deleted(?: by (?:its|the) author)?)|(?:hmm[. …]* ?)?this page (?:doesn['’]t|does not) exist|(?:post|tweet) not found)[.!]?$/i.test(txt(e)));
+  const unavailable=/^(?:this (?:post|tweet) (?:is (?:unavailable|no longer available)|(?:was|has been) deleted(?: by (?:its|the) author)?)|(?:hmm[. …]* ?)?this page (?:doesn['’]t|does not) exist(?:[.!]? try searching for something else)?|(?:post|tweet) not found)[.!]?$/i;
+  return qs('[data-testid="primaryColumn"] [data-testid="emptyState"], [data-testid="primaryColumn"] [data-testid="error-detail"], [data-testid="primaryColumn"] span').some(e=>
+    !e.closest('article,[role="link"]')&&unavailable.test(txt(e).replace(/\s+/g,' ')));
 }
-function repostRemoved(item,owner){if(!onStatus(item.id))return false;const c=target(item,owner,null);return !!c&&!test('unretweet',c.a).length&&test('retweet',c.a).length===1;}
-async function observeRemoval(item,owner,fresh=false,ms=12000){
+function repostState(c){
+  const own=name=>test(name,c.a).filter(e=>outer(e,c.a)).length;
+  const active=own('unretweet'),inactive=own('retweet');
+  if(active===1&&!inactive)return 'present';
+  if(inactive===1&&!active)return 'removed';
+  return 'unknown';
+}
+async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false){
   const deadline=Date.now()+ms;
+  let state='unknown',since=0;
   do{
-    await health(owner);
-    if(item.kind==='repost'){
-      if(repostRemoved(item,owner))return {verified:true,evidence:'Repost no longer active'};
-    }else if(!fresh&&deletionToast()){
-      return {verified:true,evidence:'X deletion confirmation'};
-    }else if(fresh&&onStatus(item.id)&&!target(item,owner,null)&&unavailableNotice()){
-      return {verified:true,unavailable:true,evidence:'Exact post URL reports unavailable after the deletion attempt'};
+    // Navigation can unmount the profile link immediately after the click.
+    // Never treat a redirect, a blank page or a lost message as success.
+    if(!fresh&&!onStatus(item.id)){
+      await checkWarnings(owner);
+      if(test('AppTabBar_Profile_Link').length!==1)return {needsVerification:true};
     }
-    if(!fresh&&!onStatus(item.id))break;
+    await health(owner,fresh?5000:0);
+    if(!fresh&&item.kind==='post'&&(sawToast()||deletionToast())){
+      return {verified:true,evidence:'X deletion confirmation'};
+    }
+    if(!onStatus(item.id))break;
+    if(fresh||item.kind==='repost'){
+      const c=target(item,owner,null);
+      let observed='unknown';
+      if(c)observed=item.kind==='post'?'present':repostState(c);
+      else if(fresh&&item.kind==='post'&&unavailableNotice())observed='unavailable';
+      if(state!==observed){state=observed;since=Date.now();}
+      if(state==='removed')return {verified:true,evidence:'Repost no longer active'};
+      if(state==='unavailable'&&Date.now()-since>=Math.min(ms/2,750)){
+        return {verified:true,unavailable:true,evidence:'Post unavailable on its own page after the attempt'};
+      }
+    }
     await sleep(250);
   }while(Date.now()<deadline);
   if(!fresh)return {needsVerification:true};
-  if(!onStatus(item.id))throw Error(`Could not verify ${item.id}: X redirected from the exact status URL.`);
-  if(target(item,owner,null))throw Error(`Could not verify ${item.id}: ${item.kind==='repost'?'repost still active or state unclear':'post still present'}. No automatic retry.`);
-  throw Error(`Could not verify ${item.id}: no explicit deletion/unavailable notice. No automatic retry.`);
+  if(!onStatus(item.id))throw Error(`Could not verify ${item.id}. X redirected away from the post.`);
+  if(state==='present'&&Date.now()-since>=Math.min(ms,2000)){
+    return {present:true,evidence:item.kind==='post'?'Post still visible':'Repost still active'};
+  }
+  throw Error(`Could not verify ${item.id}. X showed no clear result.`);
+}
+async function clickAndObserve(button,item,owner){
+  // Start observing before the single irreversible click. Background timers
+  // can miss a brief toast between polls, particularly after a route change.
+  let seen=false;
+  const watcher=typeof MutationObserver==='function'&&item.kind==='post'
+    ?new MutationObserver(()=>{if(!seen)seen=deletionToast();}):null;
+  try{
+    watcher?.observe(document.body,{childList:true,subtree:true,characterData:true});
+    button.click();
+    return await observeRemoval(item,owner,false,12000,()=>seen);
+  }finally{watcher?.disconnect();}
 }
 // The actual X button uses data-testid="caret" and aria-label="More".
 function postScopes(article){
@@ -155,9 +203,9 @@ async function prepare(item,owner,before){prepared=null;const c=await waitTarget
 }await health(owner);const nonce=crypto.randomUUID();prepared={nonce,item,owner,before};return {nonce};}
 async function commit(nonce){const p=prepared;prepared=null;if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');const {item,owner,before}=p;await health(owner);const c=requireTarget(item,owner,before);
 if(item.kind==='repost'){
-  one(test('unretweet',c.a),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');b.click();
+  one(test('unretweet',c.a).filter(e=>outer(e,c.a)),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');return clickAndObserve(b,item,owner);
 }else{
-  const b=one(test('confirmationSheetConfirm'),'delete confirmation');const d=b.closest('[role="dialog"], [role="alertdialog"]');if(!d||!/^delete$/i.test(txt(b))||!/delete (?:this |your )?(?:post|tweet)/i.test(txt(d)))throw Error('Unexpected confirmation text.');if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');b.click();
-}return observeRemoval(item,owner);}
-B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
+  const b=one(test('confirmationSheetConfirm'),'delete confirmation');const d=b.closest('[role="dialog"], [role="alertdialog"]');if(!d||!/^delete$/i.test(txt(b))||!/delete (?:this |your )?(?:post|tweet)/i.test(txt(d)))throw Error('Unexpected confirmation text.');if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');return clickAndObserve(b,item,owner);
+}}
+B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner,8000);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
 })();
