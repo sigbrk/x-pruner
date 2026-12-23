@@ -53,6 +53,34 @@ function target(item,owner,before){const path=location.pathname.match(/\/status\
 async function waitTarget(item,owner,before,ms=15000){const end=Date.now()+ms;do{await health(owner);const c=target(item,owner,before);if(c)return c;await sleep(250);}while(Date.now()<end);return null;}
 function requireTarget(item,owner,before){const c=target(item,owner,before);if(!c)throw Error(`Exact post ${item.id} disappeared after preparation.`);return c;}
 async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;while(Date.now()<end){try{const v=fn();if(v)return v;}catch(e){last=e;}await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
+function deletionToast(){
+  return qs('[data-testid="toast"],[role="status"],[role="alert"]').some(e=>/^(?:your )?(?:post|tweet) (?:(?:was|has been|is) )?(?:successfully )?deleted[.!]?$/i.test(txt(e))||/^(?:successfully deleted (?:your |the )?(?:post|tweet)|(?:post|tweet) deletion successful)[.!]?$/i.test(txt(e)));
+}
+function onStatus(id){return location.pathname.match(/^\/(?:[a-z0-9_]{1,15}|i\/web)\/status\/(\d+)\/?$/i)?.[1]===id;}
+function unavailableNotice(){
+  // Only explicit notices in the primary column, not quoted posts or replies.
+  return qs('[data-testid="primaryColumn"] [data-testid="emptyState"], [data-testid="primaryColumn"] [data-testid="error-detail"], [data-testid="primaryColumn"] span').some(e=>!e.closest('article,[role="link"]')&&/^(?:this (?:post|tweet) (?:is (?:unavailable|no longer available)|(?:was|has been) deleted(?: by (?:its|the) author)?)|(?:hmm[. …]* ?)?this page (?:doesn['’]t|does not) exist|(?:post|tweet) not found)[.!]?$/i.test(txt(e)));
+}
+function repostRemoved(item,owner){if(!onStatus(item.id))return false;const c=target(item,owner,null);return !!c&&!test('unretweet',c.a).length&&test('retweet',c.a).length===1;}
+async function observeRemoval(item,owner,fresh=false,ms=12000){
+  const deadline=Date.now()+ms;
+  do{
+    await health(owner);
+    if(item.kind==='repost'){
+      if(repostRemoved(item,owner))return {verified:true,evidence:'Repost no longer active'};
+    }else if(!fresh&&deletionToast()){
+      return {verified:true,evidence:'X deletion confirmation'};
+    }else if(fresh&&onStatus(item.id)&&!target(item,owner,null)&&unavailableNotice()){
+      return {verified:true,unavailable:true,evidence:'Exact post URL reports unavailable after the deletion attempt'};
+    }
+    if(!fresh&&!onStatus(item.id))break;
+    await sleep(250);
+  }while(Date.now()<deadline);
+  if(!fresh)return {needsVerification:true};
+  if(!onStatus(item.id))throw Error(`Could not verify ${item.id}: X redirected from the exact status URL.`);
+  if(target(item,owner,null))throw Error(`Could not verify ${item.id}: ${item.kind==='repost'?'repost still active or state unclear':'post still present'}. No automatic retry.`);
+  throw Error(`Could not verify ${item.id}: no explicit deletion/unavailable notice. No automatic retry.`);
+}
 let prepared=null;
 async function prepare(item,owner,before){prepared=null;const c=await waitTarget(item,owner,before);if(!c)return {unavailable:`Post ${item.id} not found after waiting for X; no action taken.`};if(qs('[role="dialog"], [role="menu"]').length)throw Error('Close existing menus and dialogs first.');if(item.kind==='repost'){
   one(test('unretweet',c.a),'existing repost button').click();const control=await waitFor(()=>one(test('unretweetConfirm'),'Undo repost control'));if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
@@ -61,9 +89,9 @@ async function prepare(item,owner,before){prepared=null;const c=await waitTarget
 }await health(owner);const nonce=crypto.randomUUID();prepared={nonce,item,owner,before};return {nonce};}
 async function commit(nonce){const p=prepared;prepared=null;if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');const {item,owner,before}=p;await health(owner);const c=requireTarget(item,owner,before);
 if(item.kind==='repost'){
-  one(test('unretweet',c.a),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');b.click();await waitFor(()=>{const x=requireTarget(item,owner,before);return !test('unretweet',x.a).length&&test('retweet',x.a).length===1;});
+  one(test('unretweet',c.a),'existing repost button');const b=one(test('unretweetConfirm'),'Undo repost control');if(!/^undo (?:repost|retweet)$/i.test(txt(b)))throw Error('Unexpected repost action.');b.click();
 }else{
-  const b=one(test('confirmationSheetConfirm'),'delete confirmation');const d=b.closest('[role="dialog"], [role="alertdialog"]');if(!d||!/^delete$/i.test(txt(b))||!/delete (?:this |your )?(?:post|tweet)/i.test(txt(d)))throw Error('Unexpected confirmation text.');if(test('toast').some(e=>/(?:post|tweet) (?:was )?deleted/i.test(txt(e))))throw Error('Stale success toast; wait for it to disappear.');b.click();await waitFor(()=>test('toast').some(e=>/(?:your (?:post|tweet) was deleted|(?:post|tweet) deleted|successfully deleted)/i.test(txt(e))));
-}await health(owner);return {verified:true};}
-B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
+  const b=one(test('confirmationSheetConfirm'),'delete confirmation');const d=b.closest('[role="dialog"], [role="alertdialog"]');if(!d||!/^delete$/i.test(txt(b))||!/delete (?:this |your )?(?:post|tweet)/i.test(txt(d)))throw Error('Unexpected confirmation text.');if(deletionToast())throw Error('Stale success toast; wait for it to disappear.');b.click();
+}return observeRemoval(item,owner);}
+B.runtime.onMessage.addListener(m=>{if(!m?.pruner)return;return(async()=>{try{switch(m.cmd){case 'scan':await health(m.owner);return {rows:scanPage(m.owner,m.reposts)};case 'browseScan':if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};await health(m.owner);if(document.visibilityState!=='visible')return {ended:true,reason:'X tab hidden'};return {rows:scanPage(m.owner,m.reposts)};case 'scroll':await health(m.owner);window.scrollBy(0,Math.max(300,Math.floor(innerHeight*.8)));return {};case 'check':await health(m.owner);return {};case 'prepare':return await prepare(m.item,m.owner,m.before);case 'commit':return await commit(m.nonce);case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);default:throw Error('Unknown command.');}}catch(e){return {error:String(e.message||e)};}})();});
 })();

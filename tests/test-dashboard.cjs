@@ -5,7 +5,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const P=require('../preview/core.js');
 const script=fs.readFileSync(path.join(__dirname,'../preview/dashboard.js'),'utf8');
-async function setup(initialTabs,{saved={},locks=false,confirmations=[]}={}){
+async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalMock=null}={}){
   const elements=new Map();
   const makeElement=()=>({value:'',checked:false,textContent:'',disabled:false,children:[],handlers:{},
     replaceChildren(){this.children=[];},append(...items){this.children.push(...items);},
@@ -19,16 +19,16 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[]}={}){
   const calls=[];
   const tabs=initialTabs.map(x=>({...x}));
   const B={
-    storage:{local:{get:async()=>saved,set:async()=>{throw Error('Navigation must not save deletion configuration');}},onChanged:{addListener(){}}},
+    storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
-      query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
+      get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
       update:async(id,changes)=>{calls.push(['update',id,changes]);const t=tabs.find(t=>t.id===id);Object.assign(t,changes);return t;},
       create:async(options)=>{calls.push(['create',options]);const t={...options,id:9999,windowId:1};tabs.push(t);return t;}
     },
     windows:{update:async(id,changes)=>calls.push(['focus',id,changes])}
   };
   const prompts=[];
-  const context=vm.createContext({browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout,clearTimeout,console});
+  const context=vm.createContext({browser:B,Pruner:P,confirm:message=>{prompts.push(message);return confirmations.shift()??false;},document:{getElementById:el,querySelectorAll:()=>[],createElement:makeElement},navigator:locks?{locks:{request:async(name,options,cb)=>cb({})}}:{},setTimeout:removalMock?(fn)=>{fn();return 1;}:setTimeout,clearTimeout,console});
   vm.runInContext(script,context);
   await new Promise(resolve=>setImmediate(resolve));
   return {el,calls,tabs,context,prompts};
@@ -117,4 +117,16 @@ test('reposts require no extra approval checkbox; date exception is in the singl
   await h.el('run').onclick();
   assert.equal(h.prompts.length,1);assert.match(h.prompts[0],/Reposts included regardless of date/);
   assert.match(h.el('status').textContent,/Batch cancelled/);assert.equal(h.calls.length,0);
+});
+
+test('after a missing success toast the dashboard checks the exact URL without another delete',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:({cmd})=>{
+    switch(cmd){case 'check':return {};case 'prepare':return {nonce:'n'};case 'commit':return {needsVerification:true};case 'verifyRemoval':return {verified:true,unavailable:true,evidence:'Exact post URL reports unavailable after the deletion attempt'};default:throw Error('Unexpected '+cmd);}
+  }});
+  await h.el('run').onclick();
+  assert.equal(saved.log[0].state,'unavailable-after-attempt');
+  assert.equal(h.calls.filter(c=>c[0]==='reload').length,1);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit','verifyRemoval']);
+  assert.equal(saved.hold,undefined);
 });

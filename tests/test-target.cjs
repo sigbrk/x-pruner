@@ -3,15 +3,17 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const path=require('node:path');
-const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare};})();');
+const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare,observeRemoval};})();');
 const old=Date.parse('2021-01-01T00:00:00Z');
 const snowflake=String((BigInt(old)-1288834974657n)<<22n);
-function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted=false,missing=false,delay=false}={}){
+function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null}={}){
   const node=(tag,attrs={},children=[])=>{
-    const n={tagName:tag,attrs,children,parent:null,href:attrs.href,textContent:'',getClientRects:()=>[1],getAttribute:k=>attrs[k]??null,contains:e=>e===n||children.some(c=>c.contains(e))};
+    const n={tagName:tag,attrs,children,parent:null,href:attrs.href,textContent:attrs.text||'',getClientRects:()=>[1],getAttribute:k=>attrs[k]??null,contains:e=>e===n||children.some(c=>c.contains(e))};
     children.forEach(c=>c.parent=n);
     const matches=(e,sel)=>sel.split(',').some(raw=>{
-      const s=raw.trim(),m=s.match(/^([a-z]+)?(?:\[([\w-]+)(?:="([^"]+)")?\])?(?::not\(a\))?$/);
+      const s=raw.trim();
+      const split=s.lastIndexOf(' ');if(split>=0){const left=s.slice(0,split),right=s.slice(split+1);if(!matches(e,right))return false;for(let p=e.parent;p;p=p.parent)if(matches(p,left))return true;return false;}
+      const m=s.match(/^([a-z]+)?(?:\[([\w-]+)(?:="([^"]+)")?\])?(?::not\(a\))?$/);
       return m&&(!m[1]||e.tagName===m[1].toUpperCase())&&(!m[2]||m[2] in e.attrs&&(m[3]===undefined||e.attrs[m[2]]===m[3]))&&(!s.endsWith(':not(a)')||e.tagName!=='A');
     });
     n.closest=sel=>{for(let e=n;e;e=e.parent)if(matches(e,sel))return e;return null;};
@@ -24,10 +26,13 @@ function fixture({id='12345',author='alice',headerId=null,headerDate=null,quoted
   const link=a('/'+author+'/status/'+id);
   const article=node('ARTICLE',{'data-testid':'tweet'},[name,quoted?node('DIV',{'role':'link'},[link]):link]);
   let visible=!missing&&!delay;
-  const document={querySelectorAll:sel=>node('DIV',{},visible?[profile,article]:[profile]).querySelectorAll(sel)};
+  const toastNode=toast?node('DIV',{'data-testid':'toast',text:toast}):null;
+  const noticeNode=notice?node('SPAN',{text:notice}):null;
+  const quoteNode=quotedNotice?node('ARTICLE',{},[node('SPAN',{text:quotedNotice})]):null;
+  const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[article]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[])]).querySelectorAll(sel)};
   let clock=old;
   class FakeDate extends Date{static now(){return clock;}}
-  const context=vm.createContext({document,location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({})}},runtime:{onMessage:{addListener(){}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
+  const context=vm.createContext({document,location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{onMessage:{addListener(){}}}},setTimeout:fn=>{clock+=250;if(delay)visible=true;fn();}});
   vm.runInContext(source,context);
   return {lookup:context.lookup,item:{id,kind:'post',author,date:old}};
 }
@@ -49,4 +54,24 @@ test('different owner rejected even in full purge',()=>{
 test('waits for late rendering and never clicks an absent target',async()=>{
   const delayed=fixture({delay:true});assert.equal((await delayed.lookup.waitTarget(delayed.item,'alice',null)).id,delayed.item.id);
   const missing=fixture({missing:true});const result=await missing.lookup.prepare(missing.item,'alice',null);assert.match(result.unavailable,/no action taken/);
+});
+
+test('recognizes alternate X success toast wording',async()=>{
+  for(const toast of ['Your post was deleted.','Your post has been deleted.','Post successfully deleted','Successfully deleted your tweet']){
+    const {lookup,item}=fixture({missing:true,toast});assert.equal((await lookup.observeRemoval(item,'alice',false,500)).verified,true);
+  }
+});
+test('missing toast triggers read-only verification, not an error or another click',async()=>{
+  const {lookup,item}=fixture({missing:true});assert.equal((await lookup.observeRemoval(item,'alice',false,500)).needsVerification,true);
+});
+test('fresh verification requires an explicit unavailable state outside quoted posts',async()=>{
+  const good=fixture({missing:true,notice:'This Post is unavailable.'});
+  const result=await good.lookup.observeRemoval(good.item,'alice',true,500);assert.equal(result.verified,true);assert.equal(result.unavailable,true);
+  for(const options of [{missing:true},{missing:true,quotedNotice:'This Post is unavailable.'},{notice:'This Post is unavailable.'}]){
+    const {lookup,item}=fixture(options);await assert.rejects(()=>lookup.observeRemoval(item,'alice',true,500),/Could not verify/);
+  }
+});
+test('verification still stops on an account warning or existing hold',async()=>{
+  const {lookup,item}=fixture({missing:true,toast:'Your post was deleted.',hold:{reason:'HTTP 429'}});
+  await assert.rejects(()=>lookup.observeRemoval(item,'alice',false,500),/HTTP 429/);
 });
