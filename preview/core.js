@@ -41,26 +41,22 @@ function archiveJSON(text){const s=String(text).replace(/^\uFEFF/,'').trim();con
 function exactId(v){return id(v);}
 function archiveRows(data,owner){return data.map(r=>{
   const t=r.tweet||r; const wrapper=exactId(t.id_str)||exactId(t.id);if(!wrapper)return null;
-  const text=String(t.full_text||t.text||'').slice(0,350);const parent=exactId(t.in_reply_to_status_id_str)||exactId(t.in_reply_to_status_id); const conv=exactId(t.conversation_id_str)||exactId(t.conversation_id);
-  const refs=Array.isArray(t.referenced_tweets)?t.referenced_tweets:[];const original=exactId(t.retweeted_status_id_str)||exactId(t.retweeted_status_id)||exactId(t.retweeted_status?.id_str)||exactId(t.retweeted_status?.id)||exactId(refs.find(x=>x.type==='retweeted')?.id);
+  const refs=Array.isArray(t.referenced_tweets)?t.referenced_tweets:[];
+  const text=String(t.full_text||t.text||'').slice(0,350);const parent=exactId(t.in_reply_to_status_id_str)||exactId(t.in_reply_to_status_id)||exactId(refs.find(x=>x.type==='replied_to')?.id); const conv=exactId(t.conversation_id_str)||exactId(t.conversation_id);
+  const original=exactId(t.retweeted_status_id_str)||exactId(t.retweeted_status_id)||exactId(t.retweeted_status?.id_str)||exactId(t.retweeted_status?.id)||exactId(refs.find(x=>x.type==='retweeted')?.id);
   const replyHint=Boolean(t.in_reply_to_user_id_str||t.in_reply_to_user_id||t.in_reply_to_screen_name||t.in_reply_to_status_id_str||t.in_reply_to_status_id);const repost=Boolean(original||/^RT\s+@\w+:/i.test(text)); const date=Date.parse(t.created_at||'');
   return {key:repost?'r:'+(original||wrapper):'p:'+wrapper,id:repost?original:wrapper,wrapper,kind:repost?'repost':'post',date:Number.isFinite(date)?date:null,owner:handle(owner),author:repost?null:handle(owner),parent,conv,replyHint,text,archive:true,live:false};
 }).filter(Boolean);}
 function mergeRows(old,rows){const m=new Map(old.map(r=>[r.key,r]));for(const r of rows){const o=m.get(r.key);if(!o){m.set(r.key,r);continue;}if(o.owner!==r.owner)throw Error('Inventory contains a different account. Reset first.');const a=r.archive?r:o.archive?o:null;const l=r.live?r:o.live?o:null;const newer=o.kind==='repost'&&o.archive&&r.archive&&Number(o.date)>Number(r.date)?o:a; m.set(r.key,{...o,...r,...(newer?.archive?{wrapper:newer.wrapper,parent:newer.parent,conv:newer.conv,replyHint:newer.replyHint,date:newer.date,archive:true}:{}),...(l?{live:true,author:l.author||r.author||o.author,text:l.text||r.text||o.text,liveDate:l.liveDate??l.date}:{} )});}return [...m.values()];}
-function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Enter your X handle.');const all=cfg.allPosts===true, before=all?null:cutoff(cfg.before), ex=all?[]:exclusionIds(cfg.exclusions), yes=new Set(reviewed);
-  const graph=new Map(), own=new Map();function join(a,b){if(!a||!b)return;if(!graph.has(a))graph.set(a,new Set());if(!graph.has(b))graph.set(b,new Set());graph.get(a).add(b);graph.get(b).add(a);}
-  if(ex.length)for(const r of rows){if(r.kind==='post'&&r.archive){own.set(r.id,r);join(r.id,r.parent);join(r.id,r.conv);}if(r.kind==='repost'&&r.wrapper&&r.id)join(r.wrapper,r.id);}
+function classify(rows,cfg){const owner=handle(cfg.username);if(!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Enter your X handle.');const all=cfg.allPosts===true, before=all?null:cutoff(cfg.before), ex=all?[]:exclusionIds(cfg.exclusions);
+  const graph=new Map();function join(a,b){if(!a||!b)return;if(!graph.has(a))graph.set(a,new Set());if(!graph.has(b))graph.set(b,new Set());graph.get(a).add(b);graph.get(b).add(a);}
+  if(ex.length)for(const r of rows){if(r.kind==='post'){join(r.id,r.parent);join(r.id,r.conv);}if(r.kind==='repost'&&r.wrapper&&r.id)join(r.wrapper,r.id);}
   const protectedIds=new Set(ex), todo=[...ex];while(todo.length){for(const n of graph.get(todo.pop())||[]){if(!protectedIds.has(n)){protectedIds.add(n);todo.push(n);}}}
-  // Archive reply chain is complete only if each parent is known, or an explicit
-  // conversation root is present. Live-only posts need individual thread review.
-  function known(r){if(!r.archive||r.kind!=='post')return false;if(r.conv)return true;let a=r;const seen=new Set();while(a.parent){if(seen.has(a.id))return false;seen.add(a.id);a=own.get(a.parent);if(!a)return false;if(a.conv)return true;}return !a.replyHint;}
-  const unknownEx=ex.some(x=>!own.has(x)&&!graph.has(x));
   return rows.map(r=>{let status='eligible',reason='';if(r.owner!==owner){status='keep';reason='Different account';}
     else if([r.id,r.wrapper,r.parent,r.conv].some(x=>x&&protectedIds.has(x))){status='keep';reason='Excluded thread';}
     else if(r.kind==='repost'&&cfg.reposts!=='all'){status='keep';reason='Reposts disabled';}
     else if(before!==null&&r.kind==='post'&&(!Number.isFinite(r.date)||r.date>=before||Number.isFinite(r.liveDate)&&r.liveDate>=before)){status='keep';reason='At/after cutoff or unknown date';}
     else if(!id(r.id)){status='review';reason='Exact post ID missing';}
-    else if(ex.length&&(unknownEx||!known(r))&&!yes.has(r.key)){status='review';reason='Verify outside every excluded thread';}
     return {...r,status,reason};});}
 function pacing({daily,interval,batch}){
   if(![daily,interval,batch].every(n=>Number.isInteger(n)&&n>=1&&n<=86400))

@@ -4,8 +4,8 @@ function post(id,date=old,more={}){return {key:'p:'+id,id,kind:'post',date,owner
 const row=(rows,config=cfg,reviewed=[])=>P.classify(rows,config,reviewed).map(x=>x.status);
 test('exclusive UTC cutoff, missing dates, wrong account',()=>{assert.deepEqual(row([post('11111'),post('22222',boundary),post('33333',null),post('44444',old,{owner:'bob'})]),['eligible','keep','keep','keep']);assert.throws(()=>P.cutoff('2022-02-30'));});
 test('all connected archived thread members protected even if reviewed',()=>{const a=post('11111'),b=post('22222',old,{parent:a.id}),c=post('33333',old,{parent:b.id}),d=post('44444');assert.deepEqual(row([a,b,c,d],{...cfg,exclusions:'https://x.com/alice/status/22222'},[c.key]),['keep','keep','keep','eligible']);});
-test('unknown exclusion requires individual review; direct protection cannot be overridden',()=>{const a=post('11111'),b=post('22222');assert.deepEqual(row([a,b],{...cfg,exclusions:'99999'}),['review','review']);assert.deepEqual(row([a,b],{...cfg,exclusions:'99999'},[a.key]),['eligible','review']);assert.deepEqual(row([a],{...cfg,exclusions:'11111'},[a.key]),['keep']);});
-test('incomplete reply chains and live-only records require review with exclusions',()=>{const a=post('11111'),b=post('22222',old,{parent:'99999'}),c=post('33333',old,{archive:false,live:true}),d=post('44444',old,{replyHint:true});assert.deepEqual(row([a,b,c,d],{...cfg,exclusions:'11111'}),['keep','review','review','review']);});
+test('unknown exclusion does not block unrelated posts; direct protection cannot be overridden',()=>{const a=post('11111'),b=post('22222');assert.deepEqual(row([a,b],{...cfg,exclusions:'99999'}),['eligible','eligible']);assert.deepEqual(row([a,b],{...cfg,exclusions:'99999'},[a.key]),['eligible','eligible']);assert.deepEqual(row([a],{...cfg,exclusions:'11111'},[a.key]),['keep']);});
+test('incomplete chains and live-only records stay eligible unless linked',()=>{const a=post('11111'),b=post('22222',old,{parent:'99999'}),c=post('33333',old,{archive:false,live:true}),d=post('44444',old,{replyHint:true});assert.deepEqual(row([a,b,c,d],{...cfg,exclusions:'11111'}),['keep','eligible','eligible','eligible']);});
 test('reposts skip by default or all regardless of date; missing ID reviewed',()=>{const r={key:'r:12345',kind:'repost',id:'12345',date:boundary,owner:'alice'},unknown={...r,key:'r:23456',id:null};assert.deepEqual(row([r,unknown]),['keep','keep']);assert.deepEqual(row([r,unknown],{...cfg,reposts:'all'}),['eligible','review']);assert.deepEqual(row([r],{...cfg,reposts:'all',exclusions:'12345'}),['keep']);});
 test('archive parser treats data as JSON, preserves string IDs and reply parent',()=>{const js='window.YTD.tweets.part0 = '+JSON.stringify([{tweet:{id_str:'1234567890123456789',in_reply_to_status_id_str:'9876543210987654321',created_at:'Fri Dec 31 23:59:59 +0000 2021',full_text:'hi'}}]);const [r]=P.archiveRows(P.archiveJSON(js),'Alice');assert.equal(r.id,'1234567890123456789');assert.equal(r.parent,'9876543210987654321');assert.equal(r.date,old);assert.throws(()=>P.archiveJSON('window.YTD.tweets.part0 = evil()'));});
 test('live+archive merge preserves links and checks newer live timestamp',()=>{const a=post('11111',old,{parent:'22222'}),l=post('11111',boundary,{archive:false,live:true,liveDate:boundary,parent:null});for(const merged of [P.mergeRows([a],[l]),P.mergeRows([l],[a])]){assert.equal(merged[0].parent,'22222');assert.equal(merged[0].archive,true);assert.equal(merged[0].liveDate,boundary);assert.deepEqual(row(merged),['keep']);}});
@@ -37,7 +37,7 @@ test('all-posts scope removes date and thread filters, but keeps owner, ID and r
   const posts=[post('11111',boundary),post('22222',null,{archive:false,live:true}),post('33333',old,{owner:'bob'}),{...post('44444'),id:null},r];
   assert.deepEqual(row(posts,all),['eligible','eligible','keep','review','keep']);
   assert.deepEqual(row(posts,{...all,reposts:'all'}),['eligible','eligible','keep','review','eligible']);
-  assert.deepEqual(row(posts,{...all,allPosts:false}),['keep','review','keep','review','keep']);
+  assert.deepEqual(row(posts,{...all,allPosts:false}),['keep','eligible','keep','review','keep']);
 });
 
 test('blank cutoff includes undated and recent posts while protecting excluded conversations',()=>{
@@ -54,4 +54,17 @@ test('changing pace retains previous attempts, rolling expiration and unresolved
   assert.equal(P.budget(log,now,{...pace,daily:167}).remaining,165);
   assert.ok(P.budget([...log,{at:now-86400001,state:'uncertain'}],now,pace).pending);
   for(const batch of [0,1.1,NaN,Infinity,-1])assert.throws(()=>P.pacing({...pace,batch}));
+});
+
+test('missing roots, referenced replies and repost wrappers protect only linked records',()=>{
+  const rows=P.archiveRows([
+    {id_str:'10001',referenced_tweets:[{type:'replied_to',id:'90001'}]},
+    {id_str:'10002',in_reply_to_status_id_str:'10001'},
+    {id_str:'10003',conversation_id_str:'90001'},
+    {id_str:'10004',in_reply_to_status_id_str:'90002'},
+    {id_str:'10005',retweeted_status_id_str:'90003'},
+    {id_str:'10006',retweeted_status_id_str:'90004'}
+  ],'alice');
+  assert.deepEqual(row(rows,{...cfg,before:'',reposts:'all',exclusions:'10002\n10005\n99999'}),
+    ['keep','keep','keep','eligible','keep','eligible']);
 });

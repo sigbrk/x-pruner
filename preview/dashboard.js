@@ -145,10 +145,25 @@ function renderLog(){
   $('currentRun').textContent=runStart?`Run started ${clock(runStart)}\n`+log.filter(inRun).map(line).join('\n'):'';
   $('log').textContent=log.filter(e=>!inRun(e)).slice(-100).reverse().map(line).join('\n')||'No previous attempts.';
 }
+function exclusionSummary(){
+  if(cfg.allPosts||!cfg.exclusions.trim())return '';
+  const ids=P.exclusionIds(cfg.exclusions);
+  if(!ids.length)return '';
+  const missing=new Set(ids);
+  for(const r of rows){
+    for(const id of [r.id,r.wrapper,r.parent,r.conv])missing.delete(id);
+    if(!missing.size)break;
+  }
+  return missing.size
+    ? ` · Exclusion IDs missing from inventory: ${missing.size} of ${ids.length}. Only known thread links are protected. Check the listed IDs.`
+    : ` · All ${ids.length} exclusion IDs matched`;
+}
 function render(){
+  let summary="";
   try{
     const attempted=excludedAttempts();
-    const classified=P.classify(rows,cfg,reviewed);
+    const classified=P.classify(rows,cfg);
+    summary=exclusionSummary();
     progressKeys=new Set(classified.filter(r=>r.status==='eligible').map(r=>r.key));
     view=classified.map(r=>attempted.has(r.key)?{...r,status:'attempted',reason:'Previously attempted; not retried automatically'}:r);
   }catch{view=[];progressKeys.clear();}
@@ -156,7 +171,7 @@ function render(){
   selected=new Set([...selected].filter(k=>allowed.has(k)));
   const included=allBatch()?ready.length:selected.size;
   const counts=[`${ready.length} ready to delete`,`${view.filter(r=>r.status==='review').length} needs review`,`${view.filter(r=>r.status==='keep').length} protected / skipped`,`${view.filter(r=>r.status==='attempted').length} already attempted`];
-  $('counts').textContent=`${rows.length} discovered · ${counts.join(' · ')} · ${included} included in batch queue`;
+  $('counts').textContent=`${rows.length} discovered · ${counts.join(' · ')} · ${included} included in batch queue`+summary;
   $('all').textContent=`Select all (${ready.length})`;
   $('all').disabled=working||!ready.length;
   $('none').disabled=working||!included;
@@ -183,14 +198,13 @@ function render(){
     const t=document.createElement('p');t.textContent=r.text||'(No text captured)';body.append(t);
     if(r.id){const a=document.createElement('a');a.href=`https://x.com/i/web/status/${r.id}`;a.target='_blank';a.rel='noreferrer';a.textContent=r.id;body.append(a);}
     if(r.reason){const p=document.createElement('p');p.textContent=r.reason;body.append(p);}
-    if(r.status==='review'&&r.id&&r.reason.startsWith('Verify')){const button=document.createElement('button');button.disabled=working;button.textContent='Verified outside excluded threads';button.onclick=()=>task(async()=>{if(!confirm('Have you inspected this post and verified that it belongs to none of your excluded threads?'))return;reviewed=[...new Set([...reviewed,r.key])];await persist();render();});body.append(button);}
     entry.append(body);box.append(entry);
   }
   renderLog();
 }
 async function persist(){await B.storage.local.set({cfg,rows,reviewed});}
 async function reload(){const data=await B.storage.local.get(['cfg','rows','reviewed','log','hold']);cfg={...defaults,...data.cfg};rows=data.rows||[];reviewed=data.reviewed||[];log=data.log||[];hold=data.hold||null;}
-async function save(){const next=readCfg();P.classify(rows,next,reviewed);if(rows.length&&next.username!==cfg.username)throw Error('Clear inventory before switching account.');if(JSON.stringify(next)!==JSON.stringify(cfg)){selected.clear();reviewed=[];}cfg=next;await persist();render();status('Configuration saved.');}
+async function save(){const next=readCfg();P.classify(rows,next);if(rows.length&&next.username!==cfg.username)throw Error('Clear inventory before switching account.');if(JSON.stringify(next)!==JSON.stringify(cfg)){selected.clear();reviewed=[];$('filter').value='eligible';page=0;}cfg=next;await persist();render();status('Configuration saved.');}
 async function xTabs(){return B.tabs.query({url:['https://x.com/*','https://twitter.com/*']});}
 function inputOwner(){const owner=P.handle($('username').value.trim());if(!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Enter your X handle first.');return owner;}
 function reportTab(tab,owner){const kind=tab&&P.discoveryKind(tab.url,owner);$('tabMatch').textContent=tab?`Matched @${owner} · ${kind||'previous cleanup tab'}`:`No matching tab for @${owner}. Click Open own profile.`;}
@@ -367,7 +381,7 @@ async function browseCollect(){
   }catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');}
   render();
 }
-async function importArchive(){await save();const files=[...$('files').files];const account=files.find(f=>f.name==='account.js');const parts=files.filter(f=>/^tweets(?:-part\d+)?\.js$/i.test(f.name));if(!account||!parts.length)throw Error('Select account.js and all tweets*.js archive parts together.');const entries=P.archiveJSON(await account.text());const name=P.handle(entries[0]?.account?.username||entries[0]?.username);if(name!==cfg.username)throw Error('Archive account does not match configured handle.');let imported=[];for(const f of parts)imported=P.mergeRows(imported,P.archiveRows(P.archiveJSON(await f.text()),name));rows=P.mergeRows(rows,imported);reviewed=[];selected.clear();await persist();render();status(`Imported ${imported.length} unique records; ${rows.length} total.`);}
+async function importArchive(){await save();const files=[...$('files').files];const account=files.find(f=>f.name==='account.js');const parts=files.filter(f=>/^tweets(?:-part\d+)?\.js$/i.test(f.name));if(!account||!parts.length)throw Error('Select account.js and all tweets*.js archive parts together.');const entries=P.archiveJSON(await account.text());const name=P.handle(entries[0]?.account?.username||entries[0]?.username);if(name!==cfg.username)throw Error('Archive account does not match configured handle.');let imported=[];for(const f of parts)imported=P.mergeRows(imported,P.archiveRows(P.archiveJSON(await f.text()),name));rows=P.mergeRows(rows,imported);$('filter').value='eligible';page=0;reviewed=[];selected.clear();await persist();render();status(`Imported ${imported.length} unique records; ${rows.length} total.`);}
 function postURL(item){
   const author=item.kind==='post'?cfg.username:/^[a-z0-9_]{1,15}$/i.test(item.author||'')?item.author:'i/web';
   return `https://x.com/${author}/status/${item.id}`;
@@ -476,7 +490,7 @@ async function recheck(){
       entry.state='requeued';
       entry.note='Still present on recheck. Eligible for a new batch under current settings.';
       await B.storage.local.set({log});
-      const eligible=P.classify(rows,cfg,reviewed).some(r=>r.key===entry.key&&r.status==='eligible');
+      const eligible=P.classify(rows,cfg).some(r=>r.key===entry.key&&r.status==='eligible');
       if(eligible)selected.add(entry.key);
       status(eligible?`Post ${item.id} is still visible. Requeued for the next batch.`:`Post ${item.id} is still visible. Current filters protect it.`);
     }else{
@@ -589,7 +603,7 @@ async function run(){
   await checkHold();
   if(P.budget(log,Date.now(),pace).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
   const done=excludedAttempts();
-  const available=P.classify(rows,cfg,reviewed).filter(r=>r.status==='eligible'&&!done.has(r.key));
+  const available=P.classify(rows,cfg).filter(r=>r.status==='eligible'&&!done.has(r.key));
   if(!available.length)throw Error('No remaining posts are ready to delete. Check the protected/review/attempted counts or discover more posts.');
   const useAll=allBatch();
   const latest=latestAttempts();

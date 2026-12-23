@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.2'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.3'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -614,4 +614,22 @@ test('opt-in confirmation prompts only for individual item before submission',as
   assert.equal(h.prompts.length,1);
   assert.match(h.prompts[0],/Remove post 10001/);
   assert.ok(!h.calls.some(c=>c[2]==='prepare'));
+});
+
+test('archive import with a missing exclusion queues unrelated posts without manual review',async()=>{
+  const h=await setup([ownTab],{saved:{cfg:{...savedCfg,before:'',exclusions:'https://x.com/alice/status/10001\n99999'}},locks:true,removalMock:()=>({})});
+  h.el('filter').value='review';
+  h.el('files').files=[
+    {name:'account.js',text:async()=>JSON.stringify([{account:{username:'alice'}}])},
+    {name:'tweets.js',text:async()=>'window.YTD.tweets.part0 = '+JSON.stringify([
+      {tweet:{id_str:'10001'}},{tweet:{id_str:'10002',in_reply_to_status_id_str:'10001'}},
+      {tweet:{id_str:'10003'}},{tweet:{id_str:'10004',in_reply_to_status_id_str:'88888'}}
+    ])}
+  ];
+  await h.el('import').onclick();
+  assert.match(h.el('counts').textContent,/2 ready to delete · 0 needs review · 2 protected/);
+  assert.match(h.el('counts').textContent,/missing from inventory: 1 of 2/);
+  assert.equal(h.el('filter').value,'eligible');
+  assert.equal(h.el('rows').children.length,2);
+  assert.match(h.el('batchSummary').textContent,/All 2 ready posts included/);
 });
