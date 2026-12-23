@@ -6,6 +6,32 @@ function statusId(value){
   const s=String(value||'').trim(); if(id(s))return s;
   try { const u=new URL(s); if(!['x.com','twitter.com','www.x.com','www.twitter.com'].includes(u.hostname))return null; return id(u.pathname.match(/\/(?:status|statuses)\/(\d+)(?:\/|$)/)?.[1]); } catch{return null;}
 }
+// Match only the intended account's discovery pages, never arbitrary X tabs.
+function xURL(value){
+  try {const u=new URL(value);return u.protocol==='https:'&&['x.com','twitter.com'].includes(u.hostname)&&!u.username&&!u.password&&!u.port?u:null;}catch{return null;}
+}
+function discoveryKind(value,owner){
+  owner=handle(owner);if(!/^[a-z0-9_]{1,15}$/.test(owner))return null;
+  const u=xURL(value);if(!u)return null;
+  const path=u.pathname.toLowerCase().replace(/\/$/,'');
+  if(path==='/'+owner)return 'profile';
+  if(path==='/'+owner+'/with_replies')return 'replies';
+  if(path==='/search'){
+    const terms=(u.searchParams.get('q')||'').toLowerCase().trim().split(/\s+/);
+    const authors=terms.filter(term=>/^from:/.test(term));
+    if(authors.length===1&&authors[0]==='from:'+owner)return 'search';
+  }
+  return null;
+}
+function pickDiscoveryTab(tabs,owner,preferredId=null){
+  const rank={profile:0,replies:1,search:2};
+  const matches=tabs.filter(t=>Number.isInteger(t.id)&&discoveryKind(t.url,owner));
+  const preferred=matches.find(t=>t.id===preferredId);
+  return preferred||matches.sort((a,b)=>rank[discoveryKind(a.url,owner)]-rank[discoveryKind(b.url,owner)]||(b.lastAccessed||0)-(a.lastAccessed||0)||a.id-b.id)[0]||null;
+}
+function sameStatusPage(value,postId){
+  const u=xURL(value);return !!u&&/^\/(?:[a-z0-9_]{1,15}|i\/web)\/status\/\d{5,25}\/?$/i.test(u.pathname)&&statusId(u.href)===postId;
+}
 function exclusionIds(text){const lines=String(text||'').split(/\r?\n/).map(l=>l.trim()).filter(l=>l&&!l.startsWith('#'));const a=lines.map(statusId);if(a.some(x=>!x))throw Error('Invalid exclusion: use exact post URLs or IDs, one per line.');return [...new Set(a)];}
 function cutoff(date){if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))throw Error('Enter a cutoff date.');const t=Date.parse(date+'T00:00:00Z');if(!Number.isFinite(t)||new Date(t).toISOString().slice(0,10)!==date)throw Error('Invalid date.');return t;}
 function archiveJSON(text){const s=String(text).replace(/^\uFEFF/,'').trim();const p=s.indexOf('=');const raw=s.startsWith('[')?s:(p>=0?s.slice(p+1).trim():s);const data=JSON.parse(raw.replace(/;\s*$/,''));if(!Array.isArray(data))throw Error('Expected an X archive array.');return data;}
@@ -34,5 +60,5 @@ function classify(rows,cfg,reviewed=[]){const owner=handle(cfg.username);if(!/^[
     else if(ex.length&&(unknownEx||!known(r))&&!yes.has(r.key)){status='review';reason='Verify outside every excluded thread';}
     return {...r,status,reason};});}
 function budget(log,now=Date.now()){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,30-recent.length),wait:Math.max(0,60000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:log.some(x=>x.state==='pending'||x.state==='uncertain')};}
-const api={id,handle,statusId,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
+const api={id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
 })(globalThis);

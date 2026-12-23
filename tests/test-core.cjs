@@ -11,3 +11,22 @@ test('archive parser treats data as JSON, preserves string IDs and reply parent'
 test('live+archive merge preserves links and checks newer live timestamp',()=>{const a=post('11111',old,{parent:'22222'}),l=post('11111',boundary,{archive:false,live:true,liveDate:boundary,parent:null});for(const merged of [P.mergeRows([a],[l]),P.mergeRows([l],[a])]){assert.equal(merged[0].parent,'22222');assert.equal(merged[0].archive,true);assert.equal(merged[0].liveDate,boundary);assert.deepEqual(row(merged),['keep']);}});
 test('long IDs never parsed as numbers; invalid exclusions rejected',()=>{assert.equal(P.statusId('https://x.com/a/status/1234567890123456789?s=20'),'1234567890123456789');assert.equal(P.statusId('https://example.org/a/status/12345'),null);assert.throws(()=>P.exclusionIds('bad'));});
 test('pacing, daily budget, pending hold',()=>{const now=1700000000000;const logs=Array.from({length:30},(_,i)=>({at:now-1000*i,state:'confirmed'}));assert.equal(P.budget(logs,now).remaining,0);assert.equal(P.budget(logs,now).wait,60000);assert.equal(P.budget([{at:now-90000000,state:'pending'}],now).pending,true);});
+test('profile matching requires exact handle, own replies or account-scoped search',()=>{
+  assert.equal(P.discoveryKind('https://x.com/ALICE/?s=20','@alice'),'profile');
+  assert.equal(P.discoveryKind('https://twitter.com/alice/with_replies','alice'),'replies');
+  assert.equal(P.discoveryKind('https://x.com/search?q=from%3Aalice%20until%3A2022-01-01','alice'),'search');
+  for(const url of ['https://x.com/alice2','https://x.com/alice/status/12345','https://x.com/bob','https://x.com/home','https://x.com/search?q=from%3Aalice2','https://x.com/search?q=from%3Aalice%20OR%20from%3Abob','https://x.com.evil.example/alice','http://x.com/alice',undefined])assert.equal(P.discoveryKind(url,'alice'),null,url);
+});
+test('auto-match ignores hundreds of other tabs, prefers own profile, preserves an explicitly opened search',()=>{
+  const tabs=Array.from({length:500},(_,i)=>({id:i+1,url:i%2?'https://x.com/other'+i:'https://example.com/alice'}));
+  tabs.push({id:501,url:'https://x.com/alice/with_replies'},{id:502,url:'https://x.com/alice'},{id:503,url:'https://x.com/search?q=from%3Aalice'});
+  assert.equal(P.pickDiscoveryTab(tabs,'alice').id,502);
+  assert.equal(P.pickDiscoveryTab(tabs,'alice',503).id,503);
+  assert.equal(P.pickDiscoveryTab(tabs,'alice',107).id,502);
+  assert.equal(P.pickDiscoveryTab(tabs.slice(0,500),'alice'),null);
+});
+test('previous cleanup page must be the exact X status, not an unrelated URL',()=>{
+  assert.equal(P.sameStatusPage('https://x.com/bob/status/12345','12345'),true);
+  assert.equal(P.sameStatusPage('https://x.com/i/web/status/12345','12345'),true);
+  for(const url of ['https://x.com/bob/status/12346','https://evil.example/bob/status/12345','https://x.com/bob/status/12345/photo/1','https://x.com/home'])assert.equal(P.sameStatusPage(url,'12345'),false);
+});
