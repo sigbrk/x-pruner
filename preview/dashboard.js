@@ -231,7 +231,14 @@ async function chosen(allowPrevious=false){
   if(!tab){reportTab(null,owner);throw Error('No matching X profile or search tab. Click Open own profile first.');}
   tabId=tab.id;tabOwner=owner;reportTab(tab,owner);return tab.id;
 }
-async function checkHold(){const d=await B.storage.local.get('hold');hold=d.hold||null;if(hold)throw Error(hold.reason);}
+async function checkHold(beforeBatch=false){
+  const d=await B.storage.local.get('hold');
+  hold=d.hold||null;
+  if(!hold)return;
+  const when=Number.isFinite(hold.at)?new Date(hold.at).toISOString():'(time unknown)';
+  const context=beforeBatch?'No X request sent this batch. ':'';
+  throw Error(`Saved hold from ${when} · ${hold.reason} ${context}Check X, then use Acknowledge hold after manual inspection if unrestricted.`);
+}
 async function message(tab,cmd,extra={}){
   await checkHold();
   const token=trace.beginRequest(tab,cmd);
@@ -600,7 +607,7 @@ async function run(){
   const data=await B.storage.local.get(['cfg','rows','reviewed','log','hold']);
   if(JSON.stringify({...defaults,...data.cfg})!==JSON.stringify(cfg)||JSON.stringify(data.rows||[])!==JSON.stringify(rows)||JSON.stringify(data.reviewed||[])!==JSON.stringify(reviewed))throw Error('Inventory changed in another dashboard; reload this page.');
   log=data.log||[];hold=data.hold||null;
-  await checkHold();
+  await checkHold(true);
   if(P.budget(log,Date.now(),pace).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
   const done=excludedAttempts();
   const available=P.classify(rows,cfg).filter(r=>r.status==='eligible'&&!done.has(r.key));

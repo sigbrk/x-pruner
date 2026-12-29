@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.3'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.4'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -632,4 +632,41 @@ test('archive import with a missing exclusion queues unrelated posts without man
   assert.equal(h.el('filter').value,'eligible');
   assert.equal(h.el('rows').children.length,2);
   assert.match(h.el('batchSummary').textContent,/All 2 ready posts included/);
+});
+
+test('a stored HTTP hold reports its age before any X request and can be acknowledged',async()=>{
+  const at=Date.now()-3*86400000;
+  const saved={cfg:savedCfg,rows:[readyPost(1)],hold:{at,reason:'X returned HTTP 429. Check your account before continuing.'}};
+  const h=await setup([ownTab],{saved,locks:true,confirmations:[true],removalMock:()=>({})});
+  await h.el('run').onclick();
+  assert.equal(h.calls.length,0);
+  assert.equal(saved.log,undefined);
+  assert.match(h.el('liveLog').textContent,/Saved hold .*No X request sent.*Acknowledge hold/);
+  assert.ok(h.el('liveLog').textContent.includes(new Date(at).toISOString()));
+  assert.equal(h.el('ack').hidden,false);
+  await h.el('ack').onclick();
+  assert.equal(saved.hold,undefined);
+  assert.equal(h.calls.length,0);
+});
+
+test('only removal requests persist 429 holds, including DOM actions, without recording URLs',async()=>{
+  let completed;
+  const state={activePrune:{tabId:10,verifyTabId:11,started:Date.now()}};
+  const browser={action:{onClicked:{addListener(){}}},webRequest:{onCompleted:{addListener(fn){completed=fn;}}},
+    storage:{local:{get:async()=>state,set:async patch=>Object.assign(state,patch)}}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../preview/background.js'),'utf8'),{browser,URL});
+  const send=(operation,tabId=10,method='POST',statusCode=429)=>completed({tabId,method,statusCode,url:'https://x.com/i/api/graphql/q/'+operation+'?private=12345'});
+  await send('HomeTimeline',10,'GET');
+  await send('TweetDetail',11,'GET');
+  await send('DeleteTweet',12);
+  await send('DeleteTweet',10,'GET');
+  assert.equal(state.hold,undefined);
+  for(const op of ['DeleteTweet','DeleteRetweet']){
+    await send(op);
+    assert.ok(state.hold.reason.includes(op));
+    assert.match(state.hold.reason,/429/);
+    assert.doesNotMatch(JSON.stringify(state.hold),/private|https:/);
+  }
+  await send('TweetDetail',11,'GET',403);
+  assert.match(state.hold.reason,/403/);
 });

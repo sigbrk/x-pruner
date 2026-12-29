@@ -9,8 +9,16 @@ B.action.onClicked.addListener(async () => {
 // No request modification, interception of credentials, or response bodies.
 B.webRequest.onCompleted.addListener(async d => {
   if (![401,403,420,429].includes(d.statusCode) || d.tabId < 0) return;
+  // A tab also loads unrelated X resources. A read limit is not a deletion limit.
+  let operation='';
+  if(d.statusCode===429){
+    const path=new URL(d.url).pathname;
+    const match=d.method==='POST'&&path.match(/^\/(?:i\/api\/)?graphql\/[^/]+\/(DeleteTweet|DeleteRetweet)\/?$/);
+    if(!match)return;
+    operation=' on '+match[1];
+  }
   const {activePrune} = await B.storage.local.get('activePrune');
   if ((activePrune?.tabId === d.tabId || activePrune?.verifyTabId === d.tabId) && Date.now()-activePrune.started < 3600000) {
-    await B.storage.local.set({hold:{at:Date.now(), reason:`X returned HTTP ${d.statusCode}. Check your account before continuing.`}});
+    await B.storage.local.set({hold:{at:Date.now(), reason:`X returned HTTP ${d.statusCode}${operation}. Check your account before continuing.`}});
   }
 }, {urls:["https://x.com/*", "https://twitter.com/*"]});
