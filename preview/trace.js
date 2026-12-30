@@ -95,6 +95,7 @@ function createTrace(browser,el){
     css.rel='stylesheet';css.href=browser.runtime.getURL('style.css');doc.head.append(css);
     const panel=el('tracePanel').cloneNode(true);
     panel.querySelector('#popTrace').remove();
+    panel.querySelector('#logPanel').open=true;
     doc.body.className='logWindow';doc.body.replaceChildren(panel);
     setup(id=>doc.getElementById(id));
     draw();
@@ -109,5 +110,13 @@ function createTrace(browser,el){
       get('progressDetail').textContent=detail;
     }
   }
-  return {start,finish,write,countdown,beginRequest,endRequest,progress};
+  function state(label,detail){
+    el('stickyState').textContent=label;
+    for(const get of screens()){
+      get('runState').textContent=label;
+      get('runDetail').textContent=sanitize(detail);
+      get('runPanel').className=label.toLowerCase().replace(/[^a-z]+/g,'-');
+    }
+  }
+  return {state,start,finish,write,countdown,beginRequest,endRequest,progress};
 }

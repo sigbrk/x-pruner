@@ -3,6 +3,7 @@ const B=globalThis.browser||globalThis.chrome,P=Pruner,$=x=>document.getElementB
 const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:false};let cfg={...defaults},rows=[],reviewed=[],selected=new Set(),log=[],hold=null,working=false,stopped=false,page=0,view=[],tabId=null,lastTarget=null,tabOwner=null;
 const trace=createTrace(B,$);
 const status=s=>{
+  if(s.startsWith('Stopped:')||s.startsWith('Safety hold:'))trace.state('Stopped',s.slice(s.indexOf(':')+1).trim());
   $('status').textContent=s;
   const countdown=s.match(/^Next attempt in (\d+)s/);
   if(!countdown||Number(countdown[1])%10===0||Number(countdown[1])<=3)trace.write(s);
@@ -58,6 +59,15 @@ const presets={
   fast:{daily:334,batch:334,interval:60}
 };
 let pace=presets.default;
+function scheduleOptions(){
+  const raw=$('target').value.trim();
+  const target=raw?Number(raw):null;
+  const pause=Number($('batchPause').value||300);
+  if($('target').validity?.badInput||$('batchPause').validity?.badInput)throw Error('Complete the schedule fields.');
+  if(raw&&(!Number.isSafeInteger(target)||target<1))throw Error('Choose a positive whole number of items.');
+  if(!Number.isInteger(pause)||pause<1||pause>86400)throw Error('Batch pause must be 1–86400 seconds.');
+  return {target,pause};
+}
 function readPace(){
   return P.pacing(Object.fromEntries(['interval','daily','batch'].map(k=>[k,Number($(k).value)])));
 }
@@ -71,12 +81,20 @@ function updatePace(){
     pace=readPace();
     const {interval,daily,batch}=pace;
     const budget=P.budget(log,Date.now(),pace);
-    const size=Math.min(n,batch,budget.remaining);
+    const {target,pause}=scheduleOptions();
+    const queued=n+(allBatch()?retryItems().length:0);
+    const size=Math.min(queued,target??Math.min(batch,budget.remaining));
     const capacity=Math.min(daily,86400/interval);
-    const total=n||10000;
+    const total=queued||10000;
     const minutes=Math.ceil((Math.min(daily,batch,total)-1)*interval/60);
-    $('estimate').textContent=`${total.toLocaleString('en-US')} ${n?'queued':'example'} items · ~${Math.ceil(total/capacity)} days at full pace · up to ${Math.ceil(Math.min(daily,total)/batch)} batches per daily limit · ~${minutes} min between first and last attempt per full batch.`;
-    $('run').textContent=`Start batch (up to ${size})`;
+    $('estimate').textContent=`${total.toLocaleString('en-US')} ${queued?'queued':'example'} items · ~${Math.ceil(total/capacity)} days at full pace · up to ${Math.ceil(Math.min(daily,total)/batch)} batches per daily limit · ~${minutes} min between first and last attempt per full batch.`;
+    if(target){
+      const batches=Math.ceil(size/batch);
+      const duration=P.scheduleDuration(log,Date.now(),pace,size,pause);
+      const when=new Date(Date.now()+duration).toLocaleString();
+      $('estimate').textContent=size?`${size} items · ${batches} batches · earliest finish ${when}, before verification, retries and jitter.`:'No items match the current scope.';
+    }
+    $('run').textContent=`Start ${target?'schedule':'batch'} (up to ${size})`;
     $('run').disabled=working;
   }catch(e){
     $('estimate').textContent=e.message;
@@ -97,6 +115,7 @@ function changePace(){
   renderLog();
   if(!$('run').disabled)B.storage.local.set({pacing:{...pace,method:$('method').value}}).catch(err);
 }
+$('target').oninput=$('batchPause').oninput=updatePace;
 $('method').onchange=changePace;
 $('preset').onchange=()=>{
   const preset=presets[$('preset').value];
@@ -108,7 +127,7 @@ for(const key of ['interval','daily','batch'])$(key).oninput=()=>{
   changePace();
 };
 // Count each eligible inventory key once, across batches and restarts.
-let progressKeys=new Set();
+let progressKeys=new Set(),inFlight=null;
 function outcomeText(entry){
   if(entry.state==='unavailable-after-attempt')return 'Done · post no longer available after removal';
   if(entry.state==='confirmed')return entry.kind==='repost'?'Done · repost undone':'Done · deletion confirmed by X';
@@ -129,7 +148,14 @@ function renderProgress(){
   trace.progress(done,progressKeys.size,detail);
   return `${done} done · ${progressKeys.size-done} remaining`;
 }
+function retryItems(){
+  return P.retryQueue(rows.filter(r=>progressKeys.has(r.key)),latestAttempts(),cfg.username);
+}
 function renderLog(){
+  const retries=retryItems().filter(r=>r.key!==inFlight);
+  $('retryCount').textContent=String(retries.length);
+  $('retryOnly').disabled=working||!retries.length||!allBatch();
+  $('retryList').textContent=retries.map(r=>r.kind+' · '+r.id).join('\n')||'No retries waiting.';
   renderProgress();
   const budget=P.budget(log,Date.now(),pace);
   $('budget').textContent=`${budget.remaining} attempts remaining in rolling 24h. ${budget.wait?Math.ceil(budget.wait/1000)+'s until next attempt.':''}`;
@@ -278,8 +304,9 @@ async function message(tab,cmd,extra={}){
       }
     }
     if(!response&&cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
+    if(!response&&cmd==='verifyRemoval')throw new UnclearRead('Verification tab did not respond.');
     if(!response||response.error)throw Error(response?.error||'Missing X tab response.');
-    const outcome=response.blocked?'blocked':response.unavailable?'unavailable':response.needsVerification?'verification needed':response.present?'still present':'ok';
+    const outcome=response.inconclusive?'inconclusive':response.blocked?'blocked':response.unavailable?'unavailable':response.needsVerification?'verification needed':response.present?'still present':'ok';
     trace.write(`Tab ${tab} · ${cmd} returned ${outcome} in ${((Date.now()-begin)/1000).toFixed(2)}s`);
     return response;
   }finally{trace.endRequest(token);}
@@ -295,7 +322,7 @@ async function openStatus(tab,url,foreground=false){
   if(foreground&&!current.active)await B.windows.update(current.windowId,{focused:true});
   await waitForStatus(tab,id);
 }
-async function waitForStatus(tab,id){
+async function waitForStatus(tab,id,probe=false){
   const deadline=Date.now()+25000;
   let last='',nextReport=0;
   while(Date.now()<deadline){
@@ -316,6 +343,7 @@ async function waitForStatus(tab,id){
     }
     await sleep(300);
   }
+  if(probe)throw new UnclearRead('Verification page did not load.');
   throw Error(`X did not finish loading post ${id}.`);
 }
 async function nav(tab,url){
@@ -341,11 +369,11 @@ async function stopHold(reason){
   hold=data.hold||{at:Date.now(),reason};
   await B.storage.local.set({hold});
 }
-async function task(fn,{stateful=true}={}){
+async function task(fn,{stateful=true,retriesOnly=false}={}){
   if(working)return;working=true;stopped=false;
   const operation=fn===run?'batch':fn===recheck?'recheck':fn===browseCollect?'browse':fn===scanOne||fn===scanMany?'scan':null;
   if(operation)trace.start(operation);
-  if(fn===run||fn===recheck)beginRun();
+  if(fn===run||fn===recheck){beginRun();trace.state('Checking',fn===run?'Preparing schedule':'Checking previous attempt');}
   const controls=[...document.querySelectorAll('input,textarea,select,button')].filter(e=>!['stop','stop2','copyTrace','popTrace'].includes(e.id));
   controls.forEach(e=>e.disabled=true);
   try{
@@ -358,7 +386,7 @@ async function task(fn,{stateful=true}={}){
       }
       if(stateful)await clearOldPageError();
       trace.write('Inventory checked · '+rows.length+' records');
-      await fn();
+      if(fn===run)await run(retriesOnly);else await fn();
     };
     if(!stateful)await execute(); // Read-only detection and focus/create navigation never mutate an existing X page.
     else if(navigator.locks)await navigator.locks.request('x-pruner-exclusive',{ifAvailable:true},async lock=>{if(!lock)throw Error('Another extension dashboard is busy.');await execute();});
@@ -396,6 +424,8 @@ function postURL(item){
 // Never navigate the source tab during verification. Duplicating a profile
 // keeps the read in its Firefox container without requesting cookie access.
 class ProbeLost extends Error {}
+class UnclearRead extends Error {}
+class ProbeUnavailable extends UnclearRead {}
 async function readFreshStatus(source,item,alternate=false){
   const url=postURL(item);
   const origin=source==null?P.pickDiscoveryTab(await xTabs(),cfg.username,tabId):
@@ -421,7 +451,7 @@ async function readFreshStatus(source,item,alternate=false){
       if(copy.active||copy.url!==origin.url)throw new ProbeLost('Profile copy changed before navigation.');
       await B.tabs.update(probe.id,{url});
     }
-    await waitForStatus(probe.id,item.id);
+    await waitForStatus(probe.id,item.id,true);
     if(stopped)throw Error('Stopped by user.');
     const result=await message(probe.id,'verifyRemoval',{item,owner:cfg.username,expectedId:item.id});
     await checkHold();
@@ -451,7 +481,7 @@ async function readWithRecovery(tab,item){
     try{return await readFreshStatus(tab,item,true);}
     catch(next){
       if(!(next instanceof ProbeLost))throw next;
-      throw Error('Verification tab disappeared twice. Use Recheck. No second deletion sent.');
+      throw new ProbeUnavailable('Verification tab disappeared twice. Use Recheck. No second deletion sent.');
     }
   }
 }
@@ -466,9 +496,9 @@ async function verification(tab,item,{checks=2}={}){
     try{
       result=await readWithRecovery(tab,item);
       if(result.verified)return result;
-      if(!result.present)throw Error(`Could not verify ${item.id}. No clear result.`);
+      if(!result.present)throw new UnclearRead(`Could not verify ${item.id}. No clear result.`);
     }catch(e){
-      if(i+1===checks||!pageError(e.message)||stopped)throw e;
+      if(i+1===checks||!(e instanceof UnclearRead)||stopped||e instanceof ProbeUnavailable)throw e;
     }
   }
   return result;
@@ -487,7 +517,7 @@ async function saveOutcome(entry,result){
 async function recheck(){
   await checkHold();
   const entry=recoverable();
-  if(!entry){status('Nothing to recheck.');return;}
+  if(!entry){status('Nothing to recheck.');trace.state('Ready','Nothing to recheck.');return;}
   const item=rows.find(r=>r.key===entry.key&&r.id===entry.id&&r.owner===cfg.username);
   if(!item||!P.id(item.id)||entry.owner&&entry.owner!==cfg.username)throw Error('Load the matching account and archive to recheck this attempt.');
   try{
@@ -499,9 +529,11 @@ async function recheck(){
       await B.storage.local.set({log});
       const eligible=P.classify(rows,cfg).some(r=>r.key===entry.key&&r.status==='eligible');
       if(eligible)selected.add(entry.key);
+      trace.state('Ready',eligible?'Still visible. Added to the end of the queue.':'Protected by your filters.');
       status(eligible?`Post ${item.id} is still visible. Requeued for the next batch.`:`Post ${item.id} is still visible. Current filters protect it.`);
     }else{
       await saveOutcome(entry,result);
+      trace.state('Completed',outcomeText(entry));
       status(`${item.id} · ${outcomeText(entry)}. No deletion sent.`);
     }
   }catch(e){await stopHold(e.message);throw e;}
@@ -586,7 +618,17 @@ async function executeRemoval(tab,item,nonce,meta=null,before=null){
     if(!meta&&(result.clickSent!==true||result.closed!==true)){
       throw Error('No confirmation that the popup closed. Inspect X and use Recheck.');
     }
-    if(result.needsVerification)result=await verification(tab,item);
+    if(result.needsVerification){
+      result=await checkForRetry(tab,item);
+      if(!result){
+        entry.state='uncertain';
+        entry.note='Queued for a later read-only check.';
+        await B.storage.local.set({log});
+        selected.delete(item.key);
+        renderLog();
+        return entry;
+      }
+    }
     await saveOutcome(entry,result);
     trace.write(outcomeText(entry)+' · '+renderProgress());
     selected.delete(item.key);
@@ -599,7 +641,35 @@ async function executeRemoval(tab,item,nonce,meta=null,before=null){
   }
 }
 
-async function run(){
+// Only inconclusive reads after submission can be deferred. Authentication,
+// restrictions, failed submissions and unclosed dialogs still stop immediately.
+async function checkForRetry(tab,item){
+  try{return await verification(tab,item);}
+  catch(e){
+    if(stopped||!(e instanceof UnclearRead))throw e;
+    await checkHold();
+    trace.write('Verification inconclusive · '+e.message);
+    return null;
+  }
+}
+async function waitSlot(end,summary){
+  while(!stopped&&Date.now()<end){
+    const ms=end-Date.now();
+    const seconds=Math.ceil(ms/1000);
+    const when=new Date(end).toLocaleTimeString();
+    const remaining=seconds>=3600?Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m':
+      seconds>=60?Math.floor(seconds/60)+'m '+seconds%60+'s':seconds+'s';
+    trace.state('Waiting',summary+' · Next at '+when+' · '+remaining);
+    if(seconds>120){
+      $('status').textContent=`Next at ${when} · ${remaining} left · ${summary}`;
+      trace.countdown($('status').textContent);
+    }else status(`Next attempt in ${seconds}s · ${pace.interval}s minimum interval · ${summary}`);
+    await sleep(Math.min(ms,ms>120000?5000:1000));
+    await checkHold();
+  }
+}
+async function run(retriesOnly=false){
+
   pace=readPace();
   const graph=$('method').value==='graphql';
   const desired=readCfg();
@@ -608,53 +678,69 @@ async function run(){
   if(JSON.stringify({...defaults,...data.cfg})!==JSON.stringify(cfg)||JSON.stringify(data.rows||[])!==JSON.stringify(rows)||JSON.stringify(data.reviewed||[])!==JSON.stringify(reviewed))throw Error('Inventory changed in another dashboard; reload this page.');
   log=data.log||[];hold=data.hold||null;
   await checkHold(true);
-  if(P.budget(log,Date.now(),pace).pending)throw Error('Use Recheck to resolve the previous attempt without sending another deletion.');
-  const done=excludedAttempts();
-  const available=P.classify(rows,cfg).filter(r=>r.status==='eligible'&&!done.has(r.key));
-  if(!available.length)throw Error('No remaining posts are ready to delete. Check the protected/review/attempted counts or discover more posts.');
-  const useAll=allBatch();
-  const latest=latestAttempts();
-  const retry=r=>latest.get(r.key)?.state==='requeued';
-  const plan=available.filter(r=>useAll||selected.has(r.key)).sort((a,b)=>Number(retry(b))-Number(retry(a)));
-  if(!plan.length)throw Error(`${available.length} posts are ready. Click Select all or choose All ready posts as the batch scope.`);
-  if(!P.budget(log,Date.now(),pace).remaining)throw Error('Rolling 24-hour attempt limit reached.');
+  const {target,pause}=scheduleOptions();
+  const latest=latestAttempts(),useAll=allBatch();
+  const eligible=P.classify(rows,cfg).filter(r=>r.status==='eligible');
+  const available=eligible.filter(r=>!latest.has(r.key)||latest.get(r.key).state==='requeued');
+  const fresh=retriesOnly?[]:available.filter(r=>useAll||selected.has(r.key));
+  const previous=useAll?P.retryQueue(eligible,latest,cfg.username):[];
+  const budget=P.budget(log,Date.now(),pace);
+  if(!target&&!budget.remaining)throw Error('Rolling 24-hour attempt limit reached. Set a schedule target to wait for capacity.');
+  const limit=target??Math.min(pace.batch,budget.remaining);
+  const plan=[...fresh.filter(r=>!latest.has(r.key)),...fresh.filter(r=>latest.has(r.key)),...previous].slice(0,limit);
+  if(!plan.length)throw Error(available.length?`${available.length} posts are ready. Click Select all or choose All ready posts as the batch scope.`:'No matching items left in this queue.');
   const before=cfg.allPosts?null:P.cutoff(cfg.before),each=$('each').checked;
-  const count=Math.min(pace.batch,plan.length,P.budget(log,Date.now(),pace).remaining);
-  const scope=scopeText()+`\n${graph?'GraphQL':'Page controls'} · ${pace.interval}s minimum · ${pace.daily} per rolling 24h`;
-  const repostNote=!cfg.allPosts&&plan.some(r=>r.kind==='repost')?'\nReposts included regardless of date.':'';
-  const retryIds=plan.slice(0,count).filter(retry).map(r=>r.id);
-  const retryNote=retryIds.length?'\nIncludes requeued IDs '+retryIds.join(', '):'';
-  trace.write(`Plan · ${plan.length} queued · up to ${count} attempts · ${scope}${repostNote}${retryNote}`);
-  trace.write('Starting batch · locating X tab');
-  const tab=await chosen(true);
-  trace.write('Selected X tab '+tab);
-  await markActive(tab);
-  let attempts=0;
+  const count=plan.length;
+  // At most one additional check and retry per new item, always after fresh work.
+  const queue=plan.map(item=>({item,prior:latest.get(item.key)}));
+  let attempts=0,completed=0,batchEnd=0;
+  const summary=(next=false)=>`${completed} of ${count} done · ${attempts} attempts · batch ${Math.max(1,Math.ceil((attempts+Number(next))/pace.batch))}`;
+  trace.write(`Plan · ${count} items · ${pace.batch} per batch · ${pace.interval}s minimum · ${pace.daily} per rolling 24h · ${scopeText()}`);
+  let tab=null;
   try{
-    const meta=graph?await setupGraph(tab,plan.slice(0,count)):null;
-    for(const item of plan){
-      if(attempts>=count||stopped)break;
+    let meta=null;
+    for(const {item,prior} of queue){
+      if(stopped||(!target&&attempts>=limit))break;
       await checkHold();
-      const budget=P.budget(log,Date.now(),pace);
-      if(!budget.remaining)break;
-      if(budget.pending)throw Error('An earlier attempt needs a recheck.');
-      trace.write(`Budget · ${budget.remaining} remaining · pause ${Math.ceil(budget.wait/1000)}s`);
-      const end=Date.now()+budget.wait;
-      while(!stopped&&Date.now()<end){
-        status(`Next attempt in ${Math.ceil((end-Date.now())/1000)}s · ${pace.interval}s minimum interval · ${attempts}/${count} attempted`);
-        await sleep(Math.min(1000,end-Date.now()));
+      const slot=P.nextSlot(log,Date.now(),pace,batchEnd);
+      const end=Math.max(slot,prior?prior.at+60000:0);
+      if(end>Date.now())await B.storage.local.remove('activePrune');
+      await waitSlot(end,summary(true));
+      if(stopped)break;
+      if(tab===null)tab=await chosen(true);
+      await markActive(tab);
+      if(prior){
+        trace.state('Rechecking',summary());
+        const result=await checkForRetry(tab,item);
         await checkHold();
+        if(stopped)break;
+        if(!result){
+          if(prior.state==='requeued'){
+            prior.state='uncertain';
+            prior.note='No clear result on retry check.';
+            await B.storage.local.set({log});
+          }
+          continue;
+        }
+        if(result.verified){
+          await saveOutcome(prior,result);
+          completed++;
+          continue;
+        }
+        if(!result.present)continue;
+        trace.write('Still visible on fresh check · retrying once');
       }
       if(stopped)break;
-      await markActive(tab);
+      trace.state('Running',summary(true)+(prior?' · Retrying':''));
+      if(graph&&!meta)meta=await setupGraph(tab,plan);
       let nonce;
       if(!graph){
-        status(`Opening ${item.kind} ${item.id} · ${attempts+1}/${count}`);
+        status(`Opening ${item.kind} ${item.id} · ${attempts+1}`);
         await nav(tab,postURL(item));
         await message(tab,'check',{owner:cfg.username,expectedId:item.id});
-      }else status(`GraphQL · ${item.kind} ${attempts+1}/${count}`);
-      if(each)trace.write('Waiting for individual post approval');
-      if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`))break;
+      }else status(`GraphQL · ${item.kind} ${attempts+1}`);
+      if(each){trace.state('Awaiting approval',summary());trace.write('Waiting for individual post approval');}
+      if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`)){stopped=true;break;}
       if(stopped)break;
       if(!graph){
         trace.write('Account verified · checking foreground tab');
@@ -670,15 +756,23 @@ async function run(){
       await checkHold();
       if(stopped)break;
       attempts++;
-      const entry=await executeRemoval(tab,item,nonce,meta,before);
+      let entry;
+      inFlight=item.key;
+      try{entry=await executeRemoval(tab,item,nonce,meta,before);}
+      finally{inFlight=null;renderLog();}
       if(entry.notSent)return showBlocked(entry);
-      if(entry.state==='still-present'){
-        status(`Stopped · ${item.id} is still visible. Use Recheck to requeue it.`);
-        return;
-      }
+      if(entry.state==='still-present'||entry.state==='uncertain'){
+        trace.write('Moved to retry queue · continuing with next item');
+        if(!prior)queue.push({item,prior:entry});
+      }else completed++;
+      batchEnd=attempts%pace.batch===0?Date.now()+pause*1000:0;
       await checkHold();
     }
-    status(`${stopped?'Stopped':'Batch ended'} · ${attempts} attempts this batch · ${renderProgress()} across matching items.`);
+    const left=retryItems().length;
+    const label=stopped?'Stopped':completed===count?'Completed':'Retries pending';
+    const detail=summary()+' · '+left+' in retry queue';
+    trace.state(label,detail);
+    status(label+' · '+detail+' · '+renderProgress()+' across matching items.');
   }catch(e){await stopHold(e.message);throw e;}
   finally{await B.storage.local.remove('activePrune');}
 }
@@ -701,8 +795,9 @@ function openView(kind){return task(async()=>{
   $('tabMatch').textContent=`Matched @${owner} · ${search?'search':'profile'}`;
   status('X opened. Wait for results, then return to this dashboard and scan.');
 },{stateful:false});}
+$('retryOnly').onclick=()=>task(run,{retriesOnly:true});
 $('recheck').onclick=()=>task(recheck);
-$('save').onclick=()=>task(save);$('refresh').onclick=()=>task(refresh,{stateful:false});$('openSearch').onclick=()=>openView('search');$('openProfile').onclick=()=>openView('profile');$('scan').onclick=()=>task(scanOne);$('scanMore').onclick=()=>task(scanMany);$('browse').onclick=()=>task(browseCollect);$('import').onclick=()=>task(importArchive);$('stop').onclick=$('stop2').onclick=()=>{stopped=true;status('Stop requested. An in-flight action may finish.');};$('all').onclick=()=>{selected=new Set(readyRows().map(r=>r.key));$('batchScope').value='all';render();};$('none').onclick=()=>{selected.clear();$('batchScope').value='selected';render();};$('batchScope').onchange=()=>{render();};$('allPosts').onchange=syncScopeControls;$('filter').onchange=()=>{page=0;render();};$('prev').onclick=()=>{page--;render();};$('next').onclick=()=>{page++;render();};$('run').onclick=()=>task(run);$('export').onclick=()=>{const blob=new Blob([JSON.stringify({config:cfg,inventory:view,batchScope:allBatch()?'all':'selected',selected:allBatch()?readyRows().map(r=>r.key):[...selected]},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='x-pruner-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};$('ack').onclick=()=>task(async()=>{if(!confirm('Have you manually checked X and confirmed there are no account restrictions or challenges?'))return;await B.storage.local.remove('hold');hold=null;render();status('Local hold acknowledged.');});$('resolve').onclick=()=>task(async()=>{if(!confirm('Have you individually inspected every uncertain post? They will never be retried automatically.'))return;const d=await B.storage.local.get('log');log=d.log||[];for(const l of log)if(unresolved(l)){l.state='reviewed-no-retry';l.dismissed=true;}await B.storage.local.set({log});render();});$('clear').onclick=()=>task(async()=>{if(!confirm('Clear all discovered posts and manual thread reviews? Attempt history and hold remain.'))return;rows=[];reviewed=[];selected.clear();await persist();render();});
+$('save').onclick=()=>task(save);$('refresh').onclick=()=>task(refresh,{stateful:false});$('openSearch').onclick=()=>openView('search');$('openProfile').onclick=()=>openView('profile');$('scan').onclick=()=>task(scanOne);$('scanMore').onclick=()=>task(scanMany);$('browse').onclick=()=>task(browseCollect);$('import').onclick=()=>task(importArchive);$('stop').onclick=$('stop2').onclick=()=>{stopped=true;trace.state('Stopping','Waiting for the current operation.');status('Stop requested. An in-flight action may finish.');};$('all').onclick=()=>{selected=new Set(readyRows().map(r=>r.key));$('batchScope').value='all';render();};$('none').onclick=()=>{selected.clear();$('batchScope').value='selected';render();};$('batchScope').onchange=()=>{render();};$('allPosts').onchange=syncScopeControls;$('filter').onchange=()=>{$('reviewPanel').open=true;page=0;render();};$('prev').onclick=()=>{page--;render();};$('next').onclick=()=>{page++;render();};$('run').onclick=()=>task(run);$('export').onclick=()=>{const blob=new Blob([JSON.stringify({config:cfg,inventory:view,batchScope:allBatch()?'all':'selected',selected:allBatch()?readyRows().map(r=>r.key):[...selected]},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='x-pruner-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};$('ack').onclick=()=>task(async()=>{if(!confirm('Have you manually checked X and confirmed there are no account restrictions or challenges?'))return;await B.storage.local.remove('hold');hold=null;render();trace.state('Ready','Local hold cleared.');status('Local hold acknowledged.');});$('resolve').onclick=()=>task(async()=>{if(!confirm('Have you individually inspected every uncertain post? They will never be retried automatically.'))return;const d=await B.storage.local.get('log');log=d.log||[];for(const l of log)if(unresolved(l)){l.state='reviewed-no-retry';l.dismissed=true;}await B.storage.local.set({log});render();});$('clear').onclick=()=>task(async()=>{if(!confirm('Clear all discovered posts and manual thread reviews? Attempt history and hold remain.'))return;rows=[];reviewed=[];selected.clear();await persist();render();});
 B.storage.onChanged.addListener((changes,area)=>{if(area==='local'&&changes.hold){hold=changes.hold.newValue||null;if(hold&&working){stopped=true;status('Safety hold: '+hold.reason);}}});
 let refreshTimer;
 function scheduleRefresh(){clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>{if(!working)refresh().catch(err);},150);}
@@ -710,4 +805,4 @@ $('username').addEventListener('input',scheduleRefresh);
 if(B.tabs.onUpdated)B.tabs.onUpdated.addListener((id,change,tab)=>{if(id===tabId||P.discoveryKind(change.url||tab.url,P.handle($('username').value.trim())))scheduleRefresh();});
 if(B.tabs.onRemoved)B.tabs.onRemoved.addListener(id=>{if(id===tabId)scheduleRefresh();});
 if(B.tabs.onActivated)B.tabs.onActivated.addListener(scheduleRefresh);
-(async()=>{try{$('version').textContent=B.runtime?.getManifest?.().version||'';await reload();applyPace((await B.storage.local.get('pacing')).pacing);if(pageError(hold?.reason))hold=null;for(const k of configs)$(k).value=cfg[k];$('allPosts').checked=cfg.allPosts===true;await refresh();render();}catch(e){err(e);}})();
+(async()=>{try{$('version').textContent=B.runtime?.getManifest?.().version||'';await reload();applyPace((await B.storage.local.get('pacing')).pacing);if(pageError(hold?.reason))hold=null;if(hold)trace.state('Stopped','Saved hold · '+hold.reason);for(const k of configs)$(k).value=cfg[k];$('allPosts').checked=cfg.allPosts===true;await refresh();render();}catch(e){err(e);}})();

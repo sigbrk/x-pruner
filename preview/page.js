@@ -132,6 +132,7 @@ function repostState(c){
   if(inactive===1&&!active)return 'removed';
   return 'unknown';
 }
+class UnclearObservation extends Error {}
 async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false){
   const deadline=Date.now()+ms;
   const update=progress(fresh?'Read-only verification':'Checking removal',ms);
@@ -163,11 +164,11 @@ async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false
     await sleep(250);
   }while(Date.now()<deadline);
   if(!fresh)return {needsVerification:true};
-  if(!onStatus(item.id))throw Error(`Could not verify ${item.id}. X redirected away from the post.`);
+  if(!onStatus(item.id))throw new UnclearObservation(`Could not verify ${item.id}. X redirected away from the post.`);
   if(state==='present'&&Date.now()-since>=Math.min(ms,2000)){
     return {present:true,evidence:item.kind==='post'?'Post still visible':'Repost still active'};
   }
-  throw Error(`Could not verify ${item.id}. X showed no clear result.`);
+  throw new UnclearObservation(`Could not verify ${item.id}. X showed no clear result.`);
 }
 function sheetOpen(dialog){
   // The button may be removed before the surrounding dialog finishes closing.
@@ -542,7 +543,7 @@ B.runtime.onMessage.addListener(m=>{
         case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);
         default:throw Error('Unknown command.');
       }
-    }catch(e){return {error:String(e.message||e)};}
+    }catch(e){return e instanceof UnclearObservation?{inconclusive:true}:{error:String(e.message||e)};}
     finally{traceToken=null;}
   })();
 });

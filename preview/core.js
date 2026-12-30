@@ -63,6 +63,38 @@ function pacing({daily,interval,batch}){
     throw Error('Enter whole numbers from 1 to 86400 for all pacing fields.');
   return {daily,interval,batch};
 }
-function budget(log,now=Date.now(),{daily=30,interval=60}={}){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,daily-recent.length),wait:Math.max(0,interval*1000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:log.some(x=>x.state==='pending'||x.state==='uncertain')};}
-const api={id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget,pacing};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
+function budget(log,now=Date.now(),{daily=30,interval=60}={}){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,daily-recent.length),wait:Math.max(0,interval*1000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:[...new Map(log.map(e=>[e.key??e,e])).values()].some(x=>x.state==='pending'||x.state==='uncertain')};}
+// Derive retry work from the latest attempt, so reloads and successful retries
+// cannot duplicate a queue entry. The caller supplies only matching inventory.
+function retryQueue(items,latest,owner){
+  return items.filter(item=>{
+    const e=latest.get(item.key);
+    return e&&(!e.owner||e.owner===owner)&&item.owner===owner&&item.id===e.id&&
+      ['pending','uncertain','still-present'].includes(e.state);
+  });
+}
+function recentTimes(log,now){
+  return log.map(e=>e.at).filter(t=>t>now-86400000).sort((a,b)=>a-b);
+}
+function earliest(times,now,pace,batchEnd){
+  const daily=times.length>=pace.daily?times[times.length-pace.daily]+86400000:0;
+  const minimum=times.length?times[times.length-1]+pace.interval*1000:0;
+  return Math.max(now,batchEnd,daily,minimum);
+}
+function nextSlot(log,now,pace,batchEnd=0,random=Math.random()){
+  const base=earliest(recentTimes(log,now),now,pace,batchEnd);
+  // Sample once per slot. A negative offset can never shorten a hard limit.
+  return base>now?base+Math.max(0,Math.round((random*2-1)*5000)):now;
+}
+function scheduleDuration(log,now,pace,count,pause){
+  const times=recentTimes(log,now);
+  let end=now;
+  for(let i=0;i<count;i++){
+    const resume=i&&i%pace.batch===0?end+pause*1000:0;
+    end=earliest(times,end,pace,resume);
+    times.push(end);
+  }
+  return end-now;
+}
+const api={retryQueue,nextSlot,scheduleDuration,id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget,pacing};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
 })(globalThis);

@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.4'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.5'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -195,7 +195,7 @@ test('second post visible on stale read is checked twice, never deleted twice',a
   assert.equal(saved.log[1].state,'unavailable-after-attempt');
   assert.equal(saved.hold,undefined);
 });
-test('still present stops before post three and no selector hold is persisted',async()=>{
+test('still visible entries move behind fresh work and receive one retry each',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)]};
   const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
     if(cmd==='check')return {};
@@ -204,12 +204,13 @@ test('still present stops before post three and no selector hold is persisted',a
     if(cmd==='verifyRemoval')return {present:true};
   }});
   await h.el('run').onclick();
-  assert.equal(saved.log.length,2);
+  assert.deepEqual(Array.from(saved.log,x=>x.id),['10001','10002','10003','10002','10003']);
   assert.equal(saved.log[1].state,'still-present');
   assert.equal(saved.hold,undefined);
-  assert.match(h.el('status').textContent,/10002 is still visible/);
+  assert.equal(h.el('runState').textContent,'Retries pending');
+  assert.equal(h.el('retryCount').textContent,'2');
   assert.equal(h.el('recheck').hidden,false);
-  assert.equal(h.calls.filter(c=>c[2]==='commit').length,2);
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,5);
 });
 test('legacy reviewed-no-retry and matching stale hold recover across dashboard restart',async()=>{
   const old=attempt();
@@ -230,9 +231,9 @@ test('legacy reviewed-no-retry and matching stale hold recover across dashboard 
   assert.equal(saved.log.length,2);
   assert.equal(P.budget(saved.log).remaining,28);
   await h.el('run').onclick();
-  assert.match(h.el('liveLog').textContent,/requeued IDs/);
-  assert.equal(saved.log[2].id,'10002');
-  assert.equal(saved.log[3].id,'10003');
+  assert.match(h.el('liveLog').textContent,/retrying once/);
+  assert.equal(saved.log[2].id,'10003');
+  assert.equal(saved.log[3].id,'10002');
   assert.doesNotMatch(h.el('currentRun').textContent,/10001|Could not verify/);
   assert.match(h.el('log').textContent,/10001/);
   assert.equal(h.el('recheck').hidden,true);
@@ -461,9 +462,9 @@ test('countdown is visible between attempts and Home can open the next post dire
     [3,ownTab.url+'/status/10001'],[3,ownTab.url+'/status/10002']
   ]);
   assert.equal(h.tabs[0].url,'https://x.com/home');
-  assert.equal(saved.log[1].at-saved.log[0].at,60000);
-  assert.match(steps[1],/Next attempt in 59s · 60s minimum interval/);
-  assert.match(steps.at(-1),/Next attempt in 1s/);
+  assert.ok(saved.log[1].at-saved.log[0].at>=60000&&saved.log[1].at-saved.log[0].at<=65000);
+  assert.ok(steps.some(s=>s.includes('Next attempt in 59s · 60s minimum interval')));
+  assert.match(steps.at(-1),/Next attempt in [12]s/);
   assert.doesNotMatch(h.el('liveLog').textContent,/Next attempt in 59s/);
 });
 
@@ -511,7 +512,7 @@ test('GraphQL keeps original tab, observes custom pace and verifies every post s
   };
   await h.el('run').onclick();
   assert.deepEqual(sent,['10001','10002'],h.el('status').textContent);
-  assert.equal(saved.log[1].at-saved.log[0].at,90000);
+  assert.ok(saved.log[1].at-saved.log[0].at>=90000&&saved.log[1].at-saved.log[0].at<=95000);
   assert.equal(h.calls.filter(c=>c[2]==='verifyRemoval').length,2);
   assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3).length,0);
   assert.ok(!JSON.stringify(saved).includes(client));
@@ -669,4 +670,86 @@ test('only removal requests persist 429 holds, including DOM actions, without re
   }
   await send('TweetDetail',11,'GET',403);
   assert.match(state.hold.reason,/403/);
+});
+
+test('unclear reads reserve one target slot, fresh posts go first and retry requires positive recheck',async()=>{
+  const saved={cfg:savedCfg,rows:[1,2,3].map(i=>readyPost(i))};
+  const sent=[];let reads=0;
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit'){
+      sent.push(nonce);
+      return sent.length===1?{clickSent:true,closed:true,needsVerification:true}:{clickSent:true,closed:true,verified:true};
+    }
+    if(cmd==='verifyRemoval')return ++reads<=2?{}:{present:true};
+  }});
+  h.el('target').value='2';
+  await h.el('run').onclick();
+  assert.deepEqual(sent,['10001','10002','10001']);
+  assert.equal(reads,4);
+  assert.equal(h.el('runState').textContent,'Completed');
+  assert.match(h.el('runDetail').textContent,/2 of 2 done/);
+  assert.equal(h.el('retryCount').textContent,'0');
+});
+
+test('scheduler crosses batches and rolling limits without exceeding target',async()=>{
+  const saved={cfg:savedCfg,rows:[1,2,3,4].map(i=>readyPost(i)),pacing:{interval:10,daily:2,batch:1}};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
+  }});
+  h.el('target').value='3';h.el('batchPause').value='90';
+  await h.el('run').onclick();
+  assert.equal(saved.log.length,3);
+  assert.ok(saved.log[1].at-saved.log[0].at>=90000);
+  assert.ok(saved.log[2].at-saved.log[0].at>=86400000);
+  assert.match(h.el('runDetail').textContent,/3 of 3 done/);
+});
+
+test('restored retry queue respects filters and never resubmits a gone post',async()=>{
+  const saved={cfg:{...savedCfg,exclusions:'10002'},rows:[1,2,3].map(i=>readyPost(i)),
+    log:[attempt('10001','uncertain'),attempt('10002','still-present')]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+    assert.equal(cmd,'verifyRemoval');
+    return {verified:true,unavailable:true};
+  }});
+  assert.equal(h.el('retryCount').textContent,'1');
+  await h.el('retryOnly').onclick();
+  assert.equal(saved.log.length,2);
+  assert.equal(saved.log[0].state,'unavailable-after-attempt');
+  assert.equal(saved.log[1].state,'still-present');
+  assert.equal(h.el('retryCount').textContent,'0');
+  assert.equal(h.el('runState').textContent,'Completed');
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,0);
+});
+
+test('stopping during the daily wait never opens a tab or sends an attempt',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)],pacing:{batch:1,interval:30,daily:1},log:[attempt('10002','confirmed')]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({})});
+  h.el('target').value='1';
+  let state;
+  h.context.setTimeout=fn=>{state=h.el('runState').textContent;h.el('stop2').onclick();fn();};
+  await h.el('run').onclick();
+  assert.equal(state,'Waiting');
+  assert.equal(h.el('stickyState').textContent,'Stopped');
+  assert.equal(saved.log.length,1);
+  assert.equal(h.calls.length,0);
+});
+
+test('GraphQL gives fresh work priority over saved uncertainty and keeps inconclusive reads queued',async()=>{
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1),readyPost(2)],log:[attempt('10001','uncertain')]};
+  const sent=[];
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove'){sent.push(item.id);return {submitted:true,needsVerification:true};}
+    if(cmd==='verifyRemoval')return item.id==='10002'?{verified:true}:{inconclusive:true};
+  }});
+  h.context.fetch=async()=>({ok:true,text:async()=>`"${client}";{queryId:"abcdefghijklmnop",operationName:"DeleteTweet"}`});
+  await h.el('run').onclick();
+  assert.deepEqual(sent,['10002']);
+  assert.equal(h.el('runState').textContent,'Retries pending');
+  assert.equal(h.el('retryCount').textContent,'1');
+  assert.equal(saved.log[0].state,'uncertain');
 });

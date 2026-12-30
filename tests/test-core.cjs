@@ -68,3 +68,21 @@ test('missing roots, referenced replies and repost wrappers protect only linked 
   assert.deepEqual(row(rows,{...cfg,before:'',reposts:'all',exclusions:'10002\n10005\n99999'}),
     ['keep','keep','keep','eligible','keep','eligible']);
 });
+
+test('jitter respects hard interval, batch pause, rolling window and lowered limits',()=>{
+  const now=1800000000000, pace={interval:60,daily:2};
+  const log=[{at:now-20000},{at:now-120000},{at:now-240000}];
+  assert.equal(P.nextSlot([],now,pace,0,1),now);
+  for(const random of [0,0.25,0.5,0.75,1]){
+    const offset=Math.max(0,(random*2-1)*5000);
+    assert.equal(P.nextSlot(log.slice(0,1),now,pace,0,random),now+40000+offset);
+    assert.equal(P.nextSlot(log,now,pace,0,random),now+86400000-120000+offset);
+    assert.equal(P.nextSlot([],now,pace,now+180000,random),now+180000+offset);
+  }
+});
+
+test('finish estimate includes current allowance and batch pauses',()=>{
+  const pace={daily:2,interval:10,batch:2},now=1800000000000;
+  assert.equal(P.scheduleDuration([{at:now-60000}],now,pace,2,90),86400000-60000);
+  assert.equal(P.scheduleDuration([],now,{...pace,daily:30},3,90),100000);
+});
