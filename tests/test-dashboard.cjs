@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.6'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.7'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -263,15 +263,13 @@ test('new run clears old diagnostics and history stays separate even when cancel
   assert.match(h.el('log').textContent,/10002/);
 });
 
-test('a lost reply or an open popup cannot trigger navigation, verification or another delete',async()=>{
-  for(const outcome of ['disconnect','missing','open','failed','unacknowledged']){
+test('an open popup or explicit confirmation failure still stops without navigating',async()=>{
+  for(const outcome of ['open','failed','unacknowledged']){
     const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
     const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
       if(cmd==='check')return {};
       if(cmd==='prepare')return {nonce:'n'};
       if(cmd==='commit'){
-        if(outcome==='disconnect')throw Error('page closed message channel');
-        if(outcome==='missing')return undefined;
         if(outcome==='failed')return {error:'Expected exactly one delete confirmation; found 0.'};
         if(outcome==='open')return {clickSent:true,closed:false,needsVerification:true};
         return {needsVerification:true};
@@ -360,7 +358,7 @@ test('live progress reaches dashboard before prepare returns, even if media neve
   await h.el('run').onclick();
   assert.doesNotMatch(h.el('liveLog').textContent,/Menu unavailable/);
 });
-test('reconnects on outgoing document and does not replay a disconnected prepare',async()=>{
+test('reconnects on outgoing document and bounds persistent prepare failures',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
   let checks=0,injections=0;
   const h=await setup([ownTab],{saved,locks:true,removalMock:m=>{
@@ -373,7 +371,9 @@ test('reconnects on outgoing document and does not replay a disconnected prepare
   }};
   await h.el('run').onclick();
   assert.equal(injections,1);
-  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','check','prepare']);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','check','prepare','check','prepare','check','prepare']);
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,2);
+  assert.match(h.el('status').textContent,/Could not reconnect/);
   assert.match(h.el('liveLog').textContent,/Outgoing document/);
   assert.match(h.el('liveLog').textContent,/prepare delivery failed/);
   assert.equal(saved.log?.length||0,0);
@@ -801,4 +801,142 @@ test('inconclusive verification moves to retry queue and next fresh removal runs
   assert.equal(h.el('retryCount').textContent,'1');
   assert.equal(h.el('runState').textContent,'Retries pending');
   assert.equal(saved.hold,undefined);
+});
+
+function graphFixture(h){
+  h.context.fetch=async()=>({ok:true,text:async()=>`"${client}";{queryId:"abcdefghijklmnop",operationName:"DeleteTweet"}`});
+}
+test('closed source during pacing reconnects to a matching profile and refreshes the client',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],pacing:graphPace};
+  const h=await setup([ownTab,{id:4,url:'https://x.com/bob',windowId:1},{...ownTab,id:5}],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove')return {submitted:true,needsVerification:true};
+    if(cmd==='verifyRemoval'){
+      if(item.id==='10001')h.tabs.splice(h.tabs.findIndex(t=>t.id===3),1);
+      return {verified:true};
+    }
+  }});
+  graphFixture(h);
+  await h.el('run').onclick();
+  assert.deepEqual(h.calls.filter(c=>c[2]==='graphRemove').map(c=>c[1]),[3,5]);
+  assert.equal(h.el('runState').textContent,'Completed');
+});
+test('lost GraphQL delivery checks the post separately and continues without resending',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],pacing:graphPace};
+  const sent=[];
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove'){
+      sent.push(item.id);
+      if(item.id==='10001')throw Error('Could not establish connection. Receiving end does not exist.');
+      return {submitted:true,needsVerification:true};
+    }
+    if(cmd==='verifyRemoval')return {verified:true,unavailable:true};
+  }});
+  graphFixture(h);
+  await h.el('run').onclick();
+  assert.deepEqual(sent,['10001','10002']);
+  assert.equal(saved.log[0].state,'unavailable-after-attempt');
+  assert.match(h.el('liveLog').textContent,/Reconnecting/);
+});
+test('disconnected prepare starts over on a new profile and confirms only the new nonce',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  let prepares=0;
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,nonce})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare'){
+      if(!prepares++)throw Error('Tab disconnected');
+      return {nonce:'new'};
+    }
+    if(cmd==='commit'){assert.equal(nonce,'new');return {clickSent:true,closed:true,verified:true};}
+  }});
+  await h.el('run').onclick();
+  assert.equal(prepares,2);
+  assert.equal(saved.log.length,1);
+  assert.equal(saved.log[0].state,'confirmed');
+});
+
+test('lost DOM commit replies use a separate read and never repeat a possibly sent click',async()=>{
+  for(const missing of [true,false]){
+    const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+    const commits=[];
+    const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+      if(cmd==='check')return {};
+      if(cmd==='prepare')return {nonce:item.id};
+      if(cmd==='commit'){
+        commits.push(nonce);
+        if(nonce==='10002')return {clickSent:true,closed:true,verified:true};
+        if(missing)return undefined;
+        throw Error('page closed message channel');
+      }
+      if(cmd==='verifyRemoval')return {present:true};
+    }});
+    await h.el('run').onclick();
+    assert.deepEqual(commits,['10001','10002']);
+    assert.deepEqual(Array.from(saved.log,e=>e.state),['still-present','confirmed']);
+    assert.equal(h.el('retryCount').textContent,'1');
+    assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3&&c[2].url).length,1);
+  }
+});
+test('reconnection refuses mismatched identity and never touches a repurposed tab',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+  let checks=0;
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='check')return ++checks===1?{}:{error:'Signed-in account does not match configuration.'};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit'){
+      h.tabs[0].url='https://example.org';
+      return {clickSent:true,closed:true,verified:true};
+    }
+  }});
+  await h.el('run').onclick();
+  assert.equal(h.tabs[0].url,'https://example.org');
+  assert.equal(saved.log.length,1);
+  assert.match(saved.hold.reason,/does not match/);
+  assert.equal(h.el('runState').textContent,'Stopped');
+});
+test('GraphQL reload reattaches the content script before recording a second submission',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],pacing:graphPace};
+  let attached=true,injected=0;
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+    if(!attached)throw Error('Could not establish connection. Receiving end does not exist.');
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove')return {submitted:true,needsVerification:true};
+    if(cmd==='verifyRemoval'){attached=false;return {verified:true};}
+  }});
+  graphFixture(h);
+  h.context.browser.scripting={executeScript:async()=>{injected++;attached=true;return [{}];}};
+  await h.el('run').onclick();
+  assert.equal(injected,1);
+  assert.equal(h.calls.filter(c=>c[2]==='graphRemove').length,2);
+  assert.equal(h.el('runState').textContent,'Completed');
+});
+
+test('Stop during reconnect prevents new tabs and submissions',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')throw Error('Receiving end does not exist.');
+  }});
+  const delay=h.context.setTimeout;
+  h.context.setTimeout=(fn,ms)=>{
+    if(h.el('runState').textContent==='Reconnecting')h.el('stop2').onclick();
+    return delay(fn,ms);
+  };
+  await h.el('run').onclick();
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,0);
+  assert.equal(saved.log,undefined);
+  assert.equal(h.el('runState').textContent,'Stopped');
+});
+test('login redirects stop instead of reconnecting around a challenge',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:'one'};
+    if(cmd==='commit'){h.tabs[0].url='https://x.com/i/flow/login';return {clickSent:true,closed:true,verified:true};}
+  }});
+  await h.el('run').onclick();
+  assert.equal(saved.log.length,1);
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,0);
+  assert.match(saved.hold.reason,/challenge/);
 });

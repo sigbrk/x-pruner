@@ -25,6 +25,8 @@ const txt=e=>(e.innerText||e.textContent||'').trim();
 const test=(s,root=document)=>qs(`[data-testid="${s}"]`,root);
 function identity(){const a=one(test('AppTabBar_Profile_Link'),'signed-in profile link');const m=new URL(a.href||a.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i);if(!m)throw Error('Cannot identify signed-in X account.');return m[1].toLowerCase();}
 async function checkWarnings(owner){if(!['x.com','twitter.com'].includes(location.hostname)||!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Wrong site/account.');if(/\/(?:account\/access|i\/flow|challenge|login)(?:\/|$)/i.test(location.pathname))throw Error('Login or account challenge detected.');if(qs('iframe[src*="captcha"], iframe[src*="arkoselabs"], iframe[src*="challenge"]').length)throw Error('Challenge detected.');if(qs('[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid="toast"]').some(e=>/rate limit|temporarily (?:restricted|locked|limited)|account (?:is |has been )?(?:suspended|locked)|verify (?:that )?you are human|unusual activity|try again later|something went wrong/i.test(txt(e))))throw Error('X warning or restriction detected.');const {hold}=await B.storage.local.get('hold');if(hold)throw Error(hold.reason); }
+class ProfileNotReady extends Error {}
+class DocumentChanged extends Error {}
 async function health(owner,waitMs=0,verification=false){
   const deadline=Date.now()+waitMs,update=waitMs&&progress('Signed-in account',waitMs);
   do{
@@ -35,7 +37,8 @@ async function health(owner,waitMs=0,verification=false){
       report('Profile link unavailable in verification tab · inconclusive read');
       throw new UnclearObservation('Verification profile did not load.');
     }
-    if(profiles||Date.now()>=deadline){
+    if(!profiles&&Date.now()>=deadline)throw new ProfileNotReady('Expected exactly one signed-in profile link; found 0.');
+    if(profiles){
       if(identity()!==owner)throw Error('Signed-in account does not match configuration.');
       return;
     }
@@ -96,7 +99,7 @@ function scanPage(owner,reposts){const path=location.pathname.toLowerCase();cons
   out.push({key:'p:'+c.id,id:c.id,kind:'post',date:c.date,liveDate:c.date,owner,author:c.author,text:c.text,live:true,archive:false});
 }return out;}
 function target(item,owner,before,stats){
-  if(!onStatus(item.id))throw Error('Unexpected post page.');
+  if(!onStatus(item.id))throw new DocumentChanged('Unexpected post page.');
   const matches=cards(item.id,stats).filter(c=>c.id===item.id);
   if(!matches.length)return null;const c=one(matches,'exact post');if(item.kind==='post'){
   if(c.author!==owner)throw Error('Post ownership mismatch.');
@@ -438,7 +441,7 @@ async function prepare(item,owner,before){
 async function commit(nonce){
   const p=prepared;
   prepared=null;
-  if(!p||p.nonce!==nonce)throw Error('Missing or stale confirmation.');
+  if(!p||p.nonce!==nonce)throw new DocumentChanged('Missing or stale confirmation.');
   const {item,owner,before}=p;
   if(item.kind==='repost'){
     await health(owner);
@@ -494,7 +497,7 @@ async function graphRemove({item,owner,before,meta}){
       method:'POST',credentials:'same-origin',redirect:'error',headers,
       body:JSON.stringify({variables,queryId}),signal:AbortSignal.timeout(20000)
     });
-  }catch{throw Error('GraphQL response lost. Use Recheck before continuing.');}
+  }catch{return {disconnected:true,error:'GraphQL response lost. Use Recheck before continuing.'};}
   report('GraphQL · HTTP '+response.status);
   if(!response.ok){
     const reset=Number(response.headers.get('x-rate-limit-reset'))*1000;
@@ -549,7 +552,12 @@ B.runtime.onMessage.addListener(m=>{
         case 'verifyRemoval':return await observeRemoval(m.item,m.owner,true);
         default:throw Error('Unknown command.');
       }
-    }catch(e){return e instanceof UnclearObservation?{inconclusive:true}:{error:String(e.message||e)};}
+    }catch(e){
+      if(e instanceof UnclearObservation)return {inconclusive:true};
+      if((e instanceof ProfileNotReady||e instanceof DocumentChanged)&&['check','prepare','commit','graphSetup','graphRemove'].includes(m.cmd))
+        return {disconnected:true,error:e.message};
+      return {error:String(e.message||e)};
+    }
     finally{traceToken=null;}
   })();
 });

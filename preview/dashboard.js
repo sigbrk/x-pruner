@@ -251,7 +251,7 @@ async function chosen(allowPrevious=false){
   if(!tab&&allowPrevious&&lastTarget?.owner===owner){
     tab=tabs.find(t=>t.id===lastTarget.tabId&&P.sameStatusPage(t.url,lastTarget.id))||null;
   }
-  if(!tab&&allowPrevious&&rows.some(r=>r.archive&&r.owner===owner)){
+  if(!tab&&allowPrevious&&rows.some(r=>r.owner===owner)){
     tab=await B.tabs.create({url:`https://x.com/${owner}`,active:false});
   }
   if(!tab){reportTab(null,owner);throw Error('No matching X profile or search tab. Click Open own profile first.');}
@@ -264,6 +264,10 @@ async function checkHold(beforeBatch=false){
   const when=Number.isFinite(hold.at)?new Date(hold.at).toISOString():'(time unknown)';
   const context=beforeBatch?'No X request sent this batch. ':'';
   throw Error(`Saved hold from ${when} · ${hold.reason} ${context}Check X, then use Acknowledge hold after manual inspection if unrestricted.`);
+}
+class ConnectionLost extends Error {}
+function transportFailure(e){
+  return e instanceof ConnectionLost||/invalid tab id|no tab with id|tab (?:was |has been )?closed|receiving end does not exist|message (?:port|channel) closed|frame (?:was )?removed|extension context invalidated/i.test(e.message);
 }
 async function message(tab,cmd,extra={}){
   await checkHold();
@@ -285,8 +289,8 @@ async function message(tab,cmd,extra={}){
         }else if(response||!readOnly)break;
       }catch(e){
         trace.write(`Tab ${tab} · ${cmd} delivery failed · ${e.message}`);
-        if(cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
-        if(!readOnly)throw Error('X tab navigated or disconnected.');
+        if(!readOnly||/invalid tab id|no tab with id/i.test(e.message))
+          throw new ConnectionLost(cmd+' delivery interrupted');
       }
       if(attempt===retries||Date.now()-begin>15000)break;
       // A navigation may still be replacing the outgoing document. Reconnect
@@ -299,13 +303,15 @@ async function message(tab,cmd,extra={}){
         if(frames?.[0]?.error)throw Error(frames[0].error.message||'Content script initialization failed.');
       }catch(e){
         trace.write('Script injection failed · '+e.message);
-        if(attempt+1===retries)throw e;
+        if(transportFailure(e)||attempt+1>=retries)throw new ConnectionLost(cmd+' could not attach to tab');
         await sleep(400);
       }
     }
-    if(!response&&cmd==='commit')throw Error('Confirmation response lost. Inspect the X tab and use Recheck.');
+
     if(!response&&cmd==='verifyRemoval')throw new UnclearRead('Verification tab did not respond.');
-    if(!response||response.error)throw Error(response?.error||'Missing X tab response.');
+    if(response?.disconnected)throw new ConnectionLost(cmd+' · '+response.error);
+    if(!response)throw new ConnectionLost(cmd+' response lost');
+    if(response.error)throw Error(response.error);
     const outcome=response.inconclusive?'inconclusive':response.blocked?'blocked':response.unavailable?'unavailable':response.needsVerification?'verification needed':response.present?'still present':'ok';
     trace.write(`Tab ${tab} · ${cmd} returned ${outcome} in ${((Date.now()-begin)/1000).toFixed(2)}s`);
     return response;
@@ -344,7 +350,7 @@ async function waitForStatus(tab,id,probe=false){
     await sleep(300);
   }
   if(probe)throw new UnclearRead('Verification page did not load.');
-  throw Error(`X did not finish loading post ${id}.`);
+  throw new ConnectionLost('Post navigation timed out.');
 }
 async function nav(tab,url){
   lastTarget={owner:cfg.username,tabId:tab,id:P.statusId(url)};
@@ -460,13 +466,20 @@ async function readFreshStatus(source,item,alternate=false){
   const duplicate=!alternate&&B.tabs.duplicate&&origin&&P.discoveryKind(origin.url,cfg.username);
   const options={active:false,url};
   if(origin)options.windowId=origin.windowId;
+  if(origin?.cookieStoreId?.startsWith('firefox-container-'))options.cookieStoreId=origin.cookieStoreId;
   let probe;
   if(duplicate){
     try{probe=await B.tabs.duplicate(origin.id,{active:false});}
     catch{trace.write('Profile duplication unavailable · opening post directly');}
   }
   const copied=!!probe;
-  if(!probe)probe=await B.tabs.create(options);
+  if(!probe){
+    try{probe=await B.tabs.create(options);}
+    catch(e){
+      if(/invalid window id|no window with id/i.test(e.message))throw new ProbeLost('Source window closed during verification.');
+      throw e;
+    }
+  }
   if(!Number.isInteger(probe?.id)||probe.id===origin?.id)throw Error('No independent verification tab. Use Recheck.');
   try{
     await B.storage.local.set({activePrune:{tabId:source,verifyTabId:probe.id,started:Date.now()}});
@@ -484,7 +497,7 @@ async function readFreshStatus(source,item,alternate=false){
     await checkHold();
     return result;
   }catch(e){
-    if(/invalid tab id|no tab with id|tab (?:was |has been )?closed/i.test(e.message)){
+    if(transportFailure(e)){
       throw new ProbeLost(`Verification tab ${probe.id} closed or was replaced.`);
     }
     throw e;
@@ -576,7 +589,7 @@ function showBlocked(result){
 }
 async function foregroundPost(tab,item){
   const current=await B.tabs.get(tab);
-  if(!P.sameStatusPage(current.url,item.id))throw Error('The X tab changed before the menu opened.');
+  if(!P.sameStatusPage(current.url,item.id))throw new ConnectionLost('The X tab changed before the menu opened.');
   if(!current.active){
     trace.write('Tab inactive · bringing it forward');
     await B.tabs.update(tab,{active:true});
@@ -608,15 +621,16 @@ async function graphMetadata(urls,operations){
   trace.write(`GraphQL · scripts read=${loaded} client found=${!!meta.client} missing operations=${operations.filter(k=>!meta[k]).join(', ')||'none'}`);
   throw Error('GraphQL client metadata unavailable. Reload X or select Page controls. No deletion sent.');
 }
-async function setupGraph(tab,items){
+async function setupGraph(tab,items,cached){
   trace.write('GraphQL · checking signed-in tab and locating X client metadata');
   const deadline=Date.now()+15000;
   while(!P.xURL((await B.tabs.get(tab)).url)){
-    if(stopped||Date.now()>=deadline)throw Error('X tab unavailable. No request sent.');
+    if(stopped||Date.now()>=deadline)throw new ConnectionLost('X tab unavailable. No request sent.');
     await sleep(300);
   }
   const {urls}=await message(tab,'graphSetup',{owner:cfg.username});
-  if(!urls?.length)throw Error('No X client scripts found. Reload the X tab and try again.');
+  if(cached)return cached;
+  if(!urls?.length)throw new ConnectionLost('X client scripts have not loaded.');
   const operations=[...new Set(items.map(r=>r.kind==='post'?'DeleteTweet':'DeleteRetweet'))];
   const meta=await graphMetadata(urls,operations);
   trace.write('GraphQL ready · '+operations.join(', '));
@@ -631,8 +645,21 @@ async function executeRemoval(tab,item,nonce,meta=null,before=null){
   try{
     status(meta?'GraphQL · submitting removal':`Confirming ${item.id} and waiting for X to close the popup…`);
     if(meta&&stopped)throw Error('Stopped before GraphQL request. Use Recheck.');
-    let result=meta?await message(tab,'graphRemove',{item,owner:cfg.username,before,meta}):
-      await message(tab,'commit',{nonce});
+    let result;
+    try{
+      result=meta?await message(tab,'graphRemove',{item,owner:cfg.username,before,meta}):
+        await message(tab,'commit',{nonce});
+    }catch(e){
+      if(!(e instanceof ConnectionLost))throw e;
+      // The previous document may already have submitted the removal.
+      // Persist uncertainty before any further tab operations. Never replay it.
+      entry.state='uncertain';
+      entry.note='Connection lost during submission. Awaiting read-only verification.';
+      entry.lostReply=true;
+      await B.storage.local.set({log});
+      trace.write(entry.note);
+      return entry;
+    }
     if(meta&&(!result.submitted||!result.needsVerification))throw Error('Unknown GraphQL result. Use Recheck.');
     if(result.notSent===true&&result.blocked){
       // Only the explicit pre-click response can cancel a pending entry.
@@ -723,9 +750,75 @@ async function run(retriesOnly=false){
   let attempts=0,completed=0,batchEnd=0;
   const summary=(next=false)=>`${completed} of ${count} done · ${attempts} attempts · batch ${Math.max(1,Math.ceil((attempts+Number(next))/pace.batch))}`;
   trace.write(`Plan · ${count} items · ${pace.batch} per batch · ${pace.interval}s minimum · ${pace.daily} per rolling 24h · ${scopeText()}`);
-  let tab=null;
+  let tab=null,meta=null,context=null;
+  // Keep a stable browsing context across replacements. Never repurpose an
+  // unrelated tab just because Firefox kept its numeric ID after navigation.
+  function checkedPath(current){
+    const path=P.xURL(current?.url)?.pathname;
+    if(path&&/^\/(account\/access|i\/flow|challenge|login)(\/|$)/.test(path))
+      throw Error('Login or account challenge detected.');
+    return path;
+  }
+  async function connect(replace){
+    if(stopped)throw Error('Stopped by user.');
+    await checkHold();
+    if(replace){
+      meta=null;
+      const tabs=await xTabs();
+      checkedPath(tabs.find(t=>t.id===tab));
+      const matches=tabs.filter(t=>t.id!==tab&&!t.discarded&&
+        (!context||t.incognito===context.incognito&&t.cookieStoreId===context.cookieStoreId)&&
+        P.discoveryKind(t.url,cfg.username)==='profile');
+      const options={url:'https://x.com/'+cfg.username,active:false};
+      if(context?.cookieStoreId?.startsWith('firefox-container-'))options.cookieStoreId=context.cookieStoreId;
+      if(context?.incognito)options.windowId=context.windowId;
+      if(stopped)throw Error('Stopped by user.');
+      const replacement=matches[0]||await B.tabs.create(options);
+      tab=tabId=replacement.id;
+      tabOwner=cfg.username;
+      reportTab(replacement,cfg.username);
+      trace.write('Connected to replacement profile tab '+tab);
+    }else if(tab===null)tab=await chosen(true);
+    let current=await B.tabs.get(tab);
+    // A new tab can briefly expose about:blank. Never navigate a foreign page.
+    const deadline=Date.now()+10000;
+    while(current?.id===tab&&current.status==='loading'&&(!current.url||current.url==='about:blank')&&Date.now()<deadline){
+      if(stopped)throw Error('Stopped by user.');
+      await sleep(300);
+      await checkHold();
+      current=await B.tabs.get(tab);
+    }
+    if(current?.id!==tab||current.discarded)throw new ConnectionLost('Tab closed or discarded');
+    context??=current;
+    if(current.incognito!==context.incognito||current.cookieStoreId!==context.cookieStoreId)
+      throw Error('Replacement tab has a different Firefox browsing context.');
+    const path=checkedPath(current);
+    const last=lastTarget?.tabId===tab&&lastTarget.owner===cfg.username&&P.sameStatusPage(current.url,lastTarget.id);
+    if(!P.discoveryKind(current.url,cfg.username)&&!last&&path!=='/home')
+      throw new ConnectionLost('Cleanup tab navigated away');
+    await markActive(tab);
+  }
+  async function connected(action,replace=false){
+    for(let n=replace?1:0;n<=2;n++){
+      try{
+        if(n){
+          const detail='Reconnecting to profile · '+n;
+          trace.state('Reconnecting',summary());
+          status(detail);
+          await sleep(600*n);
+        }
+        await connect(n>0);
+        if(stopped)throw Error('Stopped by user.');
+        await checkHold();
+        return await action();
+      }catch(e){
+        if(stopped||!transportFailure(e))throw e;
+        trace.write('Tab '+tab+' · '+e.message);
+        if(n===2)throw Error('Could not reconnect to X. Open your profile and start again.');
+      }
+    }
+  }
   try{
-    let meta=null;
     for(const {item,prior} of queue){
       if(stopped||(!target&&attempts>=limit))break;
       await checkHold();
@@ -734,11 +827,11 @@ async function run(retriesOnly=false){
       if(end>Date.now())await B.storage.local.remove('activePrune');
       await waitSlot(end,summary(true));
       if(stopped)break;
-      if(tab===null)tab=await chosen(true);
-      await markActive(tab);
       if(prior){
-        trace.state('Rechecking',summary());
-        const result=await checkForRetry(tab,item);
+        const result=await connected(async()=>{
+          trace.state('Rechecking',summary());
+          return checkForRetry(tab,item);
+        });
         await checkHold();
         if(stopped)break;
         if(!result){
@@ -759,27 +852,35 @@ async function run(retriesOnly=false){
       }
       if(stopped)break;
       trace.state('Running',summary(true)+(prior?' · Retrying':''));
-      if(graph&&!meta)meta=await setupGraph(tab,plan);
-      let nonce;
-      if(!graph){
-        status(`Opening ${item.kind} ${item.id} · ${attempts+1}`);
-        await nav(tab,postURL(item));
-        await message(tab,'check',{owner:cfg.username,expectedId:item.id});
-      }else status(`GraphQL · ${item.kind} ${attempts+1}`);
-      if(each){trace.state('Awaiting approval',summary());trace.write('Waiting for individual post approval');}
-      if(each&&!confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`)){stopped=true;break;}
-      if(stopped)break;
-      if(!graph){
-        trace.write('Account verified · checking foreground tab');
+      let nonce,approved=!each,blocked;
+      await connected(async()=>{
+        if(graph){
+          status(`GraphQL · ${item.kind} ${attempts+1}`);
+          // Read-only handshake restores the content script after a reload.
+          meta=await setupGraph(tab,plan,meta);
+        }else{
+          status(`Opening ${item.kind} ${item.id} · ${attempts+1}`);
+          await nav(tab,postURL(item));
+          await message(tab,'check',{owner:cfg.username,expectedId:item.id});
+        }
+        if(stopped)return;
+        if(!approved){
+          trace.state('Awaiting approval',summary());
+          approved=confirm(`Remove ${item.kind} ${item.id}?\n\n${item.text}\n\nCancel stops the batch.`);
+          if(!approved){stopped=true;return;}
+        }
+        trace.state('Running',summary(true));
+        if(graph)return;
         await foregroundPost(tab,item);
-        if(stopped)break;
+        if(stopped)return;
         status(`Opening the menu and waiting for confirmation · ${item.id}`);
-        const prep=await message(tab,'prepare',{item,owner:cfg.username,before});
-        if(stopped)break;
-        if(prep.blocked||prep.unavailable)return showBlocked(prep);
+        const prep=await message(tab,'prepare',{item,owner:cfg.username,before,expectedId:item.id});
+        if(prep.documentChanged)throw new ConnectionLost('Post changed before preparation');
+        if(prep.blocked||prep.unavailable){blocked=prep;return;}
         if(!prep.nonce)throw Error('Missing X tab response.');
         nonce=prep.nonce;
-      }
+      });
+      if(blocked)return showBlocked(blocked);
       await checkHold();
       if(stopped)break;
       attempts++;
@@ -788,9 +889,17 @@ async function run(retriesOnly=false){
       try{entry=await executeRemoval(tab,item,nonce,meta,before);}
       finally{inFlight=null;renderLog();}
       if(entry.notSent)return showBlocked(entry);
+      if(entry.lostReply&&!stopped){
+        await connected(async()=>{
+          trace.state('Rechecking',summary());
+          const result=await checkForRetry(tab,item);
+          if(result)await saveOutcome(entry,result);
+        },true);
+        selected.delete(item.key);
+      }
       if(entry.state==='still-present'||entry.state==='uncertain'){
         trace.write('Moved to retry queue · continuing with next item');
-        if(!prior)queue.push({item,prior:entry});
+        if(!prior&&!entry.lostReply)queue.push({item,prior:entry});
       }else completed++;
       batchEnd=attempts%pace.batch===0?Date.now()+pause*1000:0;
       await checkHold();
