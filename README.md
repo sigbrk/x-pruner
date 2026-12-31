@@ -48,10 +48,15 @@ The dashboard plans from the local inventory. In DOM mode the content script use
 
 ## Validation / limitations
 
-- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 90 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
+- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 96 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
 - `python3 tests/test-page.py` — 11 offline simulated X DOM checks in Chromium using synthetic pages with no external navigation. For this optional test, install Python Playwright and run `python3 -m playwright install chromium`; alternatively set `CHROMIUM_PATH` to an installed Chromium executable. They are not required for installing or using the add-on.
 - The live X UI and actual Firefox installation have not been tested in this environment. X selectors may change. If the script stops, do not weaken safety checks merely to make it continue. The browser fixture tests are not evidence of live compatibility, completeness, or account safety.
 - No permanent signing, no automatic thread reconstruction from live conversation pages, no guarantee of discovering all historical reposts/posts. A live repost timestamp cannot be independently verified, hence the skip/all modes only.
+
+## Version 1.3.6
+
+- To refresh the archive, leave the inventory intact. Select the latest export’s extracted `data/account.js` and all `data/tweets*.js` parts together, then click **Merge selected files**. Existing items retain their positions. Only new IDs are appended. The summary separates new records, already known records and duplicates within the export. Saved filters and attempt history still determine which items can run. A merge does not remove records absent from the latest export.
+- Background verification waits up to 15 seconds for the account link before timing the post check. If the link stays missing, the read is inconclusive. The retry queue handles unresolved items while the batch continues. Wrong accounts, restrictions and failed pre-deletion account checks still stop the run.
 
 ## Version 1.3.5
 

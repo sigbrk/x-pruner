@@ -47,7 +47,50 @@ function archiveRows(data,owner){return data.map(r=>{
   const replyHint=Boolean(t.in_reply_to_user_id_str||t.in_reply_to_user_id||t.in_reply_to_screen_name||t.in_reply_to_status_id_str||t.in_reply_to_status_id);const repost=Boolean(original||/^RT\s+@\w+:/i.test(text)); const date=Date.parse(t.created_at||'');
   return {key:repost?'r:'+(original||wrapper):'p:'+wrapper,id:repost?original:wrapper,wrapper,kind:repost?'repost':'post',date:Number.isFinite(date)?date:null,owner:handle(owner),author:repost?null:handle(owner),parent,conv,replyHint,text,archive:true,live:false};
 }).filter(Boolean);}
-function mergeRows(old,rows){const m=new Map(old.map(r=>[r.key,r]));for(const r of rows){const o=m.get(r.key);if(!o){m.set(r.key,r);continue;}if(o.owner!==r.owner)throw Error('Inventory contains a different account. Reset first.');const a=r.archive?r:o.archive?o:null;const l=r.live?r:o.live?o:null;const newer=o.kind==='repost'&&o.archive&&r.archive&&Number(o.date)>Number(r.date)?o:a; m.set(r.key,{...o,...r,...(newer?.archive?{wrapper:newer.wrapper,parent:newer.parent,conv:newer.conv,replyHint:newer.replyHint,date:newer.date,archive:true}:{}),...(l?{live:true,author:l.author||r.author||o.author,text:l.text||r.text||o.text,liveDate:l.liveDate??l.date}:{} )});}return [...m.values()];}
+function mergeRows(old,rows){
+  const inventory=new Map(old.map(r=>[r.key,r]));
+  for(const r of rows){
+    const o=inventory.get(r.key);
+    if(!o){inventory.set(r.key,r);continue;}
+    if(o.owner!==r.owner)throw Error('Inventory contains a different account. Reset first.');
+    const archive=r.archive?r:o.archive?o:null;
+    const live=r.live?r:o.live?o:null;
+    const merged={...o,...r};
+    if(archive){
+      // An incomplete export must not erase known thread or cutoff evidence.
+      const source=o.archive&&r.archive&&o.kind==='repost'&&Number(o.date)>Number(r.date)?o:archive;
+      const other=source===r?o:r;
+      Object.assign(merged,{archive:true,wrapper:source.wrapper||other.wrapper,
+        parent:source.parent||other.parent,conv:source.conv||other.conv,
+        replyHint:Boolean(source.replyHint||other.replyHint),date:source.date??other.date,
+        text:source.text||other.text});
+    }
+    if(live)Object.assign(merged,{live:true,author:live.author||r.author||o.author,
+      text:live.text||merged.text,liveDate:live.liveDate??live.date});
+    inventory.set(r.key,merged);
+  }
+  return [...inventory.values()];
+}
+// Native reposts have an archive wrapper ID and sometimes a distinct source
+// ID. Resolve wrappers before deduplicating by the key used in attempt history.
+function mergeArchive(old,incoming){
+  const wrappers=new Map();
+  for(const r of [...old,...incoming]){
+    if(!r.wrapper||!r.id)continue;
+    const known=wrappers.get(r.wrapper);
+    if(known&&known.key!==r.key)throw Error('Conflicting post identities for the same archive ID. Inventory unchanged.');
+    wrappers.set(r.wrapper,r);
+  }
+  function normalize(r){
+    const source=wrappers.get(r.wrapper);
+    return r.id||!source?r:{...r,key:source.key,id:source.id,kind:source.kind};
+  }
+  const existing=mergeRows([],old.map(normalize));
+  const imported=mergeRows([],incoming.map(normalize));
+  const rows=mergeRows(existing,imported);
+  const added=rows.length-existing.length;
+  return {rows,added,known:imported.length-added,duplicates:incoming.length-imported.length};
+}
 function classify(rows,cfg){const owner=handle(cfg.username);if(!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Enter your X handle.');const all=cfg.allPosts===true, before=all?null:cutoff(cfg.before), ex=all?[]:exclusionIds(cfg.exclusions);
   const graph=new Map();function join(a,b){if(!a||!b)return;if(!graph.has(a))graph.set(a,new Set());if(!graph.has(b))graph.set(b,new Set());graph.get(a).add(b);graph.get(b).add(a);}
   if(ex.length)for(const r of rows){if(r.kind==='post'){join(r.id,r.parent);join(r.id,r.conv);}if(r.kind==='repost'&&r.wrapper&&r.id)join(r.wrapper,r.id);}
@@ -96,5 +139,5 @@ function scheduleDuration(log,now,pace,count,pause){
   }
   return end-now;
 }
-const api={retryQueue,nextSlot,scheduleDuration,id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,classify,budget,pacing};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
+const api={retryQueue,nextSlot,scheduleDuration,id,handle,statusId,xURL,discoveryKind,pickDiscoveryTab,sameStatusPage,exclusionIds,cutoff,archiveJSON,archiveRows,mergeRows,mergeArchive,classify,budget,pacing};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.Pruner=api;
 })(globalThis);

@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.5'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.6'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -752,4 +752,53 @@ test('GraphQL gives fresh work priority over saved uncertainty and keeps inconcl
   assert.equal(h.el('runState').textContent,'Retries pending');
   assert.equal(h.el('retryCount').textContent,'1');
   assert.equal(saved.log[0].state,'uncertain');
+});
+
+test('overlapping multipart imports append once, preserve exclusions, selection and attempts',async()=>{
+  const saved={cfg:{...savedCfg,before:'',exclusions:'99999'},rows:[1,2,3,4].map(i=>readyPost(i,{archive:true,live:false,wrapper:String(10000+i),parent:i===4?'99999':null})),
+    log:[attempt('10001','confirmed'),attempt('10002','uncertain')]};
+  const history=JSON.stringify(saved.log);
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({})});
+  h.el('batchScope').value='selected';
+  vm.runInContext("selected.add('p:10003')",h.context);
+  const part=(name,ids)=>({name,text:async()=>JSON.stringify(ids.map(id_str=>({tweet:{id_str}})))});
+  h.el('files').files=[{name:'account.js',text:async()=>'[{"account":{"username":"alice"}}]'},
+    part('tweets.js',['10001','10002','10003','10004','1234567890123456789']),
+    part('tweets-part1.js',['1234567890123456789','1234567890123456790'])];
+  for(const added of [2,0]){
+    await h.el('import').onclick();
+    assert.deepEqual(Array.from(saved.rows,r=>r.id),['10001','10002','10003','10004','1234567890123456789','1234567890123456790']);
+    assert.equal(JSON.stringify(saved.log),history);
+    assert.match(h.el('counts').textContent,/3 ready to delete · 0 needs review · 1 protected/);
+    assert.match(h.el('batchSummary').textContent,/1 of 3/);
+    assert.equal(h.el('retryCount').textContent,'1');
+    assert.match(h.el('status').textContent,new RegExp(added+' new'));
+  }
+});
+
+test('failed multipart import does not commit any partial changes',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1)],log:[attempt('10001','confirmed')]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:()=>({})});
+  const original=JSON.stringify(saved);
+  h.el('files').files=[{name:'account.js',text:async()=>'[{"account":{"username":"alice"}}]'},
+    {name:'tweets.js',text:async()=>'[{"tweet":{"id_str":"10002"}}]'},
+    {name:'tweets-part1.js',text:async()=>'['}];
+  await h.el('import').onclick();
+  assert.equal(JSON.stringify(saved),original);
+  assert.match(h.el('status').textContent,/Stopped/);
+});
+
+test('inconclusive verification moves to retry queue and next fresh removal runs',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],pacing:{batch:2,daily:30,interval:60}};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit')return nonce==='10001'?{clickSent:true,closed:true,needsVerification:true}:{clickSent:true,closed:true,verified:true};
+    if(cmd==='verifyRemoval')return {inconclusive:true};
+  }});
+  await h.el('run').onclick();
+  assert.deepEqual(Array.from(saved.log,e=>e.state),['uncertain','confirmed']);
+  assert.equal(h.el('retryCount').textContent,'1');
+  assert.equal(h.el('runState').textContent,'Retries pending');
+  assert.equal(saved.hold,undefined);
 });

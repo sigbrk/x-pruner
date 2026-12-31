@@ -86,3 +86,17 @@ test('finish estimate includes current allowance and batch pauses',()=>{
   assert.equal(P.scheduleDuration([{at:now-60000}],now,pace,2,90),86400000-60000);
   assert.equal(P.scheduleDuration([],now,{...pace,daily:30},3,90),100000);
 });
+
+test('new archive resolves a repost source in place without duplicating its wrapper',()=>{
+  const archive=data=>P.archiveRows(data,'alice');
+  const sparse=archive([{id_str:'11111',full_text:'RT @bob: hello'}]);
+  const complete=archive([{id_str:'11111',retweeted_status_id_str:'22222'}]);
+  const result=P.mergeArchive(sparse,complete);
+  assert.equal(result.added,0);
+  assert.equal(result.rows.length,1);
+  assert.equal(result.rows[0].key,'r:22222');
+  const again=P.mergeArchive(result.rows,sparse);
+  assert.equal(again.rows.length,1);
+  assert.equal(again.rows[0].id,'22222');
+  assert.deepEqual(row(again.rows,{...cfg,reposts:'all',exclusions:'11111'}),['keep']);
+});

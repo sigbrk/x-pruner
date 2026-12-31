@@ -416,7 +416,34 @@ async function browseCollect(){
   }catch(e){await stopHold(e.message);throw e;}finally{await B.storage.local.remove('activePrune');}
   render();
 }
-async function importArchive(){await save();const files=[...$('files').files];const account=files.find(f=>f.name==='account.js');const parts=files.filter(f=>/^tweets(?:-part\d+)?\.js$/i.test(f.name));if(!account||!parts.length)throw Error('Select account.js and all tweets*.js archive parts together.');const entries=P.archiveJSON(await account.text());const name=P.handle(entries[0]?.account?.username||entries[0]?.username);if(name!==cfg.username)throw Error('Archive account does not match configured handle.');let imported=[];for(const f of parts)imported=P.mergeRows(imported,P.archiveRows(P.archiveJSON(await f.text()),name));rows=P.mergeRows(rows,imported);$('filter').value='eligible';page=0;reviewed=[];selected.clear();await persist();render();status(`Imported ${imported.length} unique records; ${rows.length} total.`);}
+async function importArchive(){
+  const files=[...$('files').files];
+  const accounts=files.filter(f=>f.name==='account.js');
+  const parts=files.filter(f=>/^tweets(?:-part\d+)?\.js$/i.test(f.name));
+  if(accounts.length!==1||!parts.length)throw Error('Select account.js and all tweets*.js archive parts together.');
+  const entries=P.archiveJSON(await accounts[0].text());
+  const name=P.handle(entries[0]?.account?.username||entries[0]?.username);
+  const next=readCfg();
+  if(name!==next.username)throw Error('Archive account does not match configured handle.');
+  if(rows.length&&next.username!==cfg.username)throw Error('Clear inventory before switching account.');
+  const incoming=[];
+  for(const file of parts){
+    const data=P.archiveJSON(await file.text());
+    for(const row of P.archiveRows(data,name))incoming.push(row);
+  }
+  const result=P.mergeArchive(rows,incoming);
+  P.classify(result.rows,next);
+  const changed=JSON.stringify(next)!==JSON.stringify(cfg);
+  // Commit once, after all files parse. Keep the attempt log and retry queue.
+  await B.storage.local.set({cfg:next,rows:result.rows,reviewed:changed?[]:reviewed});
+  if(changed){selected.clear();reviewed=[];}
+  cfg=next;
+  rows=result.rows;
+  $('filter').value='eligible';
+  page=0;
+  render();
+  status(`Archive merged · ${result.added} new · ${result.known} already known · ${result.duplicates} duplicates in export · ${rows.length} total · ${readyRows().length} ready`);
+}
 function postURL(item){
   const author=item.kind==='post'?cfg.username:/^[a-z0-9_]{1,15}$/i.test(item.author||'')?item.author:'i/web';
   return `https://x.com/${author}/status/${item.id}`;

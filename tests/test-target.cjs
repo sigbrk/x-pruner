@@ -6,7 +6,7 @@ const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../preview/page.js'),'utf8').replace(/\}\)\(\);\s*$/, 'globalThis.lookup={target,waitTarget,prepare,observeRemoval,waitAction,postActionMenus};})();');
 const old=Date.parse('2021-01-01T00:00:00Z');
 const snowflake=String((BigInt(old)-1288834974657n)<<22n);
-function fixture({id='12345',author='alice',linkSuffix='',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null,buttons=[],cellButtons=[],quoteButtons=[],cellTestId="cellInnerDiv",otherArticle=false}={}){
+function fixture({profileDelay=0,id='12345',author='alice',linkSuffix='',headerId=null,headerDate=null,quoted=false,missing=false,delay=false,toast=null,notice=null,quotedNotice=null,hold=null,buttons=[],cellButtons=[],quoteButtons=[],cellTestId="cellInnerDiv",otherArticle=false}={}){
   const node=(tag,attrs={},children=[])=>{
     const n={tagName:tag,attrs,children,parent:null,href:attrs.href,textContent:attrs.text||'',getClientRects:()=>[1],getAttribute:k=>attrs[k]??null,contains:e=>e===n||children.some(c=>c.contains(e))};
     children.forEach(c=>{c.parent=n;c.parentElement=n;});
@@ -73,7 +73,7 @@ function fixture({id='12345',author='alice',linkSuffix='',headerId=null,headerDa
   const toastNode=toast?node('DIV',{'data-testid':'toast',text:toast}):null;
   const noticeNode=notice?node('SPAN',{text:notice}):null;
   const quoteNode=quotedNotice?node('ARTICLE',{},[node('SPAN',{text:quotedNotice})]):null;
-  const document={querySelectorAll:sel=>node('DIV',{},[profile,node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[]),...(overlay?[overlay]:[])]).querySelectorAll(sel)};
+  const document={querySelectorAll:sel=>node('DIV',{},[...(clock-old>=profileDelay?[profile]:[]),node('DIV',{'data-testid':'primaryColumn'},[...(visible?[cell]:[]),...(noticeNode?[noticeNode]:[]),...(quoteNode?[quoteNode]:[])]),...(toastNode?[toastNode]:[]),...(overlay?[overlay]:[])]).querySelectorAll(sel)};
   let clock=old;
   class FakeDate extends Date{static now(){return clock;}}
   const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{sendMessage:async m=>progress.push(m),onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
@@ -330,4 +330,19 @@ test('HTTP failures, GraphQL errors and dropped replies stop without replay or l
     assert.doesNotMatch(result.error,/sensitive/);
     assert.equal(calls,1);
   }
+});
+
+test('a slow background profile can still verify after five seconds',async()=>{
+  const f=fixture({profileDelay:11000,missing:true,notice:'This Post is unavailable.'});
+  const result=await f.send('verifyRemoval',{item:f.item,owner:'alice'});
+  assert.equal(result.unavailable,true,result.error);
+});
+test('missing profile is inconclusive only on a read, mismatches and holds still stop',async()=>{
+  const f=fixture({profileDelay:Infinity});
+  assert.equal((await f.send('verifyRemoval',{item:f.item,owner:'alice'})).inconclusive,true);
+  assert.match((await f.send('check',{owner:'alice'})).error,/signed-in profile link/);
+  const other=fixture({profileDelay:6500});
+  assert.match((await other.send('verifyRemoval',{item:other.item,owner:'bob'})).error,/does not match/);
+  const restricted=fixture({profileDelay:Infinity,hold:{reason:'HTTP 429'}});
+  assert.match((await restricted.send('verifyRemoval',{item:restricted.item,owner:'alice'})).error,/429/);
 });

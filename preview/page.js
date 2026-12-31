@@ -25,12 +25,16 @@ const txt=e=>(e.innerText||e.textContent||'').trim();
 const test=(s,root=document)=>qs(`[data-testid="${s}"]`,root);
 function identity(){const a=one(test('AppTabBar_Profile_Link'),'signed-in profile link');const m=new URL(a.href||a.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i);if(!m)throw Error('Cannot identify signed-in X account.');return m[1].toLowerCase();}
 async function checkWarnings(owner){if(!['x.com','twitter.com'].includes(location.hostname)||!/^[a-z0-9_]{1,15}$/.test(owner))throw Error('Wrong site/account.');if(/\/(?:account\/access|i\/flow|challenge|login)(?:\/|$)/i.test(location.pathname))throw Error('Login or account challenge detected.');if(qs('iframe[src*="captcha"], iframe[src*="arkoselabs"], iframe[src*="challenge"]').length)throw Error('Challenge detected.');if(qs('[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid="toast"]').some(e=>/rate limit|temporarily (?:restricted|locked|limited)|account (?:is |has been )?(?:suspended|locked)|verify (?:that )?you are human|unusual activity|try again later|something went wrong/i.test(txt(e))))throw Error('X warning or restriction detected.');const {hold}=await B.storage.local.get('hold');if(hold)throw Error(hold.reason); }
-async function health(owner,waitMs=0){
+async function health(owner,waitMs=0,verification=false){
   const deadline=Date.now()+waitMs,update=waitMs&&progress('Signed-in account',waitMs);
   do{
     await checkWarnings(owner);
     const profiles=test('AppTabBar_Profile_Link').length;
     if(update)update(`profile links=${document.querySelectorAll('[data-testid="AppTabBar_Profile_Link"]').length} visible=${profiles}`);
+    if(!profiles&&verification&&Date.now()>=deadline){
+      report('Profile link unavailable in verification tab · inconclusive read');
+      throw new UnclearObservation('Verification profile did not load.');
+    }
     if(profiles||Date.now()>=deadline){
       if(identity()!==owner)throw Error('Signed-in account does not match configuration.');
       return;
@@ -134,6 +138,8 @@ function repostState(c){
 }
 class UnclearObservation extends Error {}
 async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false){
+  // Let a background tab establish identity before timing the post observation.
+  if(fresh)await health(owner,15000,true);
   const deadline=Date.now()+ms;
   const update=progress(fresh?'Read-only verification':'Checking removal',ms);
   let state='unknown',since=0;
@@ -145,7 +151,7 @@ async function observeRemoval(item,owner,fresh=false,ms=12000,sawToast=()=>false
       await checkWarnings(owner);
       if(test('AppTabBar_Profile_Link').length!==1)return {needsVerification:true};
     }
-    await health(owner,fresh?5000:0);
+    await health(owner,fresh?Math.min(2000,Math.max(0,deadline-Date.now())):0,fresh);
     if(!fresh&&item.kind==='post'&&(sawToast()||deletionToast())){
       return {verified:true,evidence:'X deletion confirmation'};
     }
