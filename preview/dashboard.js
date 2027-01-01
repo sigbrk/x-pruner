@@ -75,7 +75,7 @@ function updatePace(){
   const graph=$('method').value==='graphql';
   $('methodHint').textContent=graph?
     'Uses your signed-in X tab and an unofficial API. Keep the tab open. A temporary background tab checks each result.':
-    'Opens each post in the foreground and uses its menu.';
+    'Uses the post menu in the X tab without switching tabs or focusing its window.';
   const n=allBatch()?readyRows().length:selected.size;
   try{
     pace=readPace();
@@ -317,15 +317,13 @@ async function message(tab,cmd,extra={}){
     return response;
   }finally{trace.endRequest(token);}
 }
-async function openStatus(tab,url,foreground=false){
+async function openStatus(tab,url){
   const id=P.statusId(url);
   const current=await B.tabs.get(tab);
   const navigate=!P.sameStatusPage(current.url,id);
   trace.write(`Tab ${tab} · ${navigate?'navigating to post':'already on target URL'} · active=${!!current.active}`);
-  if(navigate||(foreground&&!current.active)){
-    await B.tabs.update(tab,{...(navigate?{url}:{}),...(foreground?{active:true}:{})});
-  }
-  if(foreground&&!current.active)await B.windows.update(current.windowId,{focused:true});
+  // Leave tab selection and window focus entirely under user control.
+  if(navigate)await B.tabs.update(tab,{url});
   await waitForStatus(tab,id);
 }
 async function waitForStatus(tab,id,probe=false){
@@ -354,7 +352,7 @@ async function waitForStatus(tab,id,probe=false){
 }
 async function nav(tab,url){
   lastTarget={owner:cfg.username,tabId:tab,id:P.statusId(url)};
-  await openStatus(tab,url,true);
+  await openStatus(tab,url);
 }
 // Old builds persisted ordinary page errors in the same field as HTTP holds.
 function pageError(reason){
@@ -598,14 +596,9 @@ function showBlocked(result){
   }
   status('Stopped: '+(result.blocked||result.unavailable));
 }
-async function foregroundPost(tab,item){
+async function checkPostTab(tab,item){
   const current=await B.tabs.get(tab);
   if(!P.sameStatusPage(current.url,item.id))throw new ConnectionLost('The X tab changed before the menu opened.');
-  if(!current.active){
-    trace.write('Tab inactive · bringing it forward');
-    await B.tabs.update(tab,{active:true});
-    await B.windows.update(current.windowId,{focused:true});
-  }
 }
 // Read only public client metadata. Never execute downloaded JavaScript.
 async function graphMetadata(urls,operations){
@@ -880,7 +873,7 @@ async function run(retriesOnly=false){
         }
         trace.state('Running',summary(true));
         if(graph)return;
-        await foregroundPost(tab,item);
+        await checkPostTab(tab,item);
         if(stopped)return;
         status(`Opening the menu and waiting for confirmation · ${item.id}`);
         const prep=await message(tab,'prepare',{item,owner:cfg.username,before,expectedId:item.id});

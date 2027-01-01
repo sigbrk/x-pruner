@@ -78,7 +78,7 @@ function fixture({profileDelay=0,id='12345',author='alice',linkSuffix='',headerI
   class FakeDate extends Date{static now(){return clock;}}
   const context=vm.createContext({document,MutationObserver:Watcher,crypto:{randomUUID:()=>String(clock)},location:new URL('https://x.com/'+author+'/status/'+id),URL,URLSearchParams,Date:FakeDate,getComputedStyle:()=>({visibility:'visible'}),browser:{storage:{local:{get:async()=>({hold})}},runtime:{sendMessage:async m=>progress.push(m),onMessage:{addListener(fn){dispatch=fn;}}}},clearTimeout:()=>{},setTimeout:fn=>{clock+=250;if(delay)visible=true;const pending=afterSleep;afterSleep=null;pending?.();fn();}});
   vm.runInContext(source,context);
-  return {context,events,progress,replaceButton(){
+  return {context,events,progress,article,node,advance:ms=>{clock+=ms;},replaceButton(){
     const original=article.querySelectorAll('button')[0];
     const fresh=node('BUTTON',original.attrs);
     fresh.parent=fresh.parentElement=article;
@@ -345,4 +345,49 @@ test('missing profile is inconclusive only on a read, mismatches and holds still
   assert.match((await other.send('verifyRemoval',{item:other.item,owner:'bob'})).error,/does not match/);
   const restricted=fixture({profileDelay:Infinity,hold:{reason:'HTTP 429'}});
   assert.match((await restricted.send('verifyRemoval',{item:restricted.item,owner:'alice'})).error,/429/);
+});
+
+test('a hidden tab can mount its More button when the exact article scrolls into view',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret','aria-label':'More'}]});
+  h.context.document.visibilityState='hidden';
+  const button=h.article.querySelectorAll('button')[0];
+  let positioned=false;
+  button.getClientRects=()=>positioned?[1]:[];
+  h.article.scrollIntoView=()=>{positioned=true;};
+  const result=await h.lookup.waitAction(h.item,'alice',null,1000);
+  assert.ok(result.control===button);
+});
+test('a throttled background timer still performs the final menu lookup',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  const button=h.article.querySelectorAll('button')[0];
+  button.getClientRects=()=>[];
+  h.afterTick(()=>{h.advance(10000);button.getClientRects=()=>[1];});
+  assert.ok((await h.lookup.waitAction(h.item,'alice',null)).control===button);
+});
+test('a nested caret resolves only to its own button',()=>{
+  const h=fixture({buttons:[{},{"aria-label":"Share"}]});
+  const button=h.article.querySelectorAll('button')[0];
+  const marker=h.node('SPAN',{'data-testid':'caret'});
+  marker.parent=marker.parentElement=button;
+  button.children.push(marker);
+  const matches=h.lookup.postActionMenus(h.article);
+  assert.equal(matches.length,1);
+  assert.ok(matches[0]===button);
+});
+test('a delayed article is checked after a background timer misses the deadline',async()=>{
+  const h=fixture({delay:true});
+  h.afterTick(()=>h.advance(20000));
+  const result=await h.lookup.waitTarget(h.item,'alice',null);
+  assert.equal(result?.id,h.item.id);
+});
+test('menu diagnostics distinguish a hidden caret from an absent one',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.context.document.visibilityState='hidden';
+  h.article.querySelectorAll('button')[0].getClientRects=()=>[];
+  const result=await h.lookup.waitAction(h.item,'alice',null,500);
+  assert.equal(result.diagnostics[0].caretsInPost,1);
+  assert.equal(result.diagnostics[0].matched,0);
+  assert.equal(result.diagnostics[0].tab,'hidden');
+  assert.equal(result.diagnostics[1].visible,false);
+  assert.equal(h.clicks(),0);
 });

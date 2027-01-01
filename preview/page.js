@@ -109,15 +109,15 @@ function target(item,owner,before,stats){
 }if(item.kind==='repost'&&item.author&&c.author!==item.author)throw Error('Repost source author mismatch.');return c;}
 async function waitTarget(item,owner,before,ms=15000){
   const end=Date.now()+ms,update=progress('Finding exact post',ms);
-  do{
+  while(true){
     await health(owner);
     const stats={headers:0,exactLinks:0,conflicts:0};
     const c=target(item,owner,before,stats);
     if(traceToken)update(`articles=${stats.articles} headers=${stats.headers} exactLinks=${stats.exactLinks} conflicts=${stats.conflicts} carets=${test('caret').length}`);
     if(c){report('Matched exact post and author via '+c.via);return c;}
+    if(Date.now()>=end)return null;
     await sleep(250);
-  }while(Date.now()<end);
-  return null;
+  }
 }
 function requireTarget(item,owner,before){const c=target(item,owner,before);if(!c)throw Error(`Exact post ${item.id} disappeared after preparation.`);return c;}
 async function waitFor(fn,ms=12000){const end=Date.now()+ms;let last;for(;;){try{const v=fn();if(v)return v;}catch(e){last=e;}if(Date.now()>=end)break;await sleep(250);}throw Error(last?.message||'Expected UI did not appear.');}
@@ -235,12 +235,19 @@ function belongsToPost(e,article){
   return !e.closest('article,[data-testid="quoteTweet"],[data-testid="card.wrapper"],[data-testid="tweetText"],[role="link"]:not(a)');
 }
 function postActionMenus(article){
-  const enabled=e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true';
+  const enabled=e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&
+    !e.closest('[inert],[hidden],[aria-hidden="true"]');
   const valid=e=>belongsToPost(e,article)&&enabled(e);
   const scopes=postScopes(article);
   // Prefer the actual test ID in every safe scope before accessible-name fallbacks.
   for(const root of scopes){
-    const byId=qs('button[data-testid="caret"],[role="button"][data-testid="caret"]',root).filter(valid);
+    // X can label the button or an element inside it. Resolve back to the
+    // visible, enabled button and never escape the matched post's scope.
+    const buttons=new Set(qs('button,[role="button"]',root).filter(valid));
+    const byId=[...new Set(test('caret',root)
+      .filter(marker=>belongsToPost(marker,article))
+      .map(marker=>marker.closest('button,[role="button"]'))
+      .filter(button=>buttons.has(button)))];
     if(byId.length)return byId;
   }
   for(const root of scopes){
@@ -259,6 +266,8 @@ function menuDiagnostics(article){
   const scopes=postScopes(article),root=scopes.at(-1);
   return Array.from(root.querySelectorAll('button,[role="button"],[aria-haspopup],[data-testid="caret"]')).filter(e=>belongsToPost(e,article)).slice(0,50).map(e=>({
     scope:article.contains(e)?'post':'wrapper',
+    disabled:!!e.disabled||e.getAttribute('aria-disabled')==='true',
+    hiddenAncestor:!!e.closest('[inert],[hidden],[aria-hidden="true"]'),
     tag:e.tagName,
     testid:e.getAttribute('data-testid'),
     label:e.getAttribute('aria-label')?.slice(0,120)||null,
@@ -273,19 +282,27 @@ function actionControls(item,c){
 async function waitAction(item,owner,before,ms=8000){
   const update=progress('Finding '+(item.kind==='post'?'More menu':'repost button'),ms);
   const end=Date.now()+ms;
-  let count=0,diagnostics=[];
-  do{
+  let count=0,diagnostics,positioned=null;
+  // Timers in hidden tabs can resume after the deadline. Always sample the
+  // current DOM before deciding that a timeout has actually occurred.
+  while(true){
     await health(owner);
     const c=target(item,owner,before);
+    count=0;
     if(c){
       const controls=actionControls(item,c);
       count=controls.length;
       update(`usable=${count} caretsInPost=${test('caret',c.a).length}`);
+      if(count===0&&positioned!==c.a){
+        // Virtualized detail views may not mount the header until it is in view.
+        positioned=c.a;
+        c.a.scrollIntoView?.({block:'start',inline:'nearest',behavior:'instant'});
+        report('Positioned exact post · waiting for its controls');
+      }
       if(count===1){
         controls[0].scrollIntoView?.({block:'center',inline:'nearest',behavior:'instant'});
         await sleep(200);
         await health(owner);
-        // Scrolling can remount a virtualized post. Use the fresh node.
         const live=target(item,owner,before);
         const current=live?actionControls(item,live):[];
         count=current.length;
@@ -295,11 +312,17 @@ async function waitAction(item,owner,before,ms=8000){
         }
         update('After scroll · usable='+count);
       }
-      diagnostics=menuDiagnostics(c.a);
       if(item.kind==='repost'&&count===0&&test('retweet',c.a).filter(e=>outer(e,c.a)).length===1)return {unavailable:`Repost ${item.id} is no longer active; no action taken.`};
     }
+    if(Date.now()>=end){
+      const live=target(item,owner,before);
+      diagnostics=[{stage:'post controls',tab:document.visibilityState,postFound:!!live,
+        caretsInPost:live?live.a.querySelectorAll('[data-testid="caret"]').length:0,
+        matched:count},...menuDiagnostics(live?.a)];
+      break;
+    }
     await sleep(250);
-  }while(Date.now()<end);
+  }
   return {blocked:`Post ${item.id}: ${item.kind==='repost'?'undo repost':'action menu'} selector matched ${count} controls. No deletion attempted; see selector diagnostics.`,diagnostics};
 }
 // The final sheet is mounted outside the post article. Find its button in

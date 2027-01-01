@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.8'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.9'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -153,7 +153,7 @@ test('menu selector failure stops with diagnostics without a hold or skipping th
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare']);
 });
 
-test('inactive tab is activated before opening any menu, without repeating preparation',async()=>{
+test('background DOM run never activates the tab or focuses its window',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};let prepared=0;
   const h=await setup([{...ownTab,active:false}],{saved,locks:true,removalMock:({cmd})=>{
     if(cmd==='check')return {};
@@ -164,8 +164,8 @@ test('inactive tab is activated before opening any menu, without repeating prepa
   await h.el('run').onclick();
   assert.equal(saved.log.length,1);assert.equal(saved.log[0].state,'confirmed');
   assert.equal(prepared,1);
-  const activation=h.calls.findIndex(c=>c[0]==='update'&&c[2].active);
-  assert.ok(activation>=0&&activation<h.calls.findIndex(c=>c[2]==='prepare'));
+  assert.equal(h.tabs[0].active,false);
+  assert.ok(!h.calls.some(c=>c[0]==='focus'||(c[0]==='update'&&'active' in c[2])));
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit']);
 });
 
@@ -334,7 +334,7 @@ test('live progress reaches dashboard before prepare returns, even if media neve
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(expected,'10001');
   assert.ok(token);
-  assert.equal(h.tabs[0].active,true);
+  assert.ok(!h.tabs[0].active);
   const event={type:'pruner-progress',token,detail:'Clicking More menu'};
   const sender={tab:{id:ownTab.id},frameId:0};
   h.progress({...event,detail:'wrong tab'},{...sender,tab:{id:99}});
@@ -992,4 +992,17 @@ test('verification keeps the run container if the source closes after successful
   await h.el('run').onclick();
   assert.equal(h.el('runState').textContent,'Completed',h.el('status').textContent);
   assert.deepEqual(h.calls.filter(c=>c[0]==='create').map(c=>c[1].cookieStoreId),[profile.cookieStoreId]);
+});
+test('switching away after navigation never pulls the active window back before menu preparation',async()=>{
+  const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
+  const h=await setup([{...ownTab,active:true},{id:7,windowId:2,url:'https://example.org',active:true}],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='check'){h.tabs[0].active=false;return {};}
+    if(cmd==='prepare')return {nonce:item.id};
+    if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
+  }});
+  await h.el('run').onclick();
+  assert.equal(h.el('runState').textContent,'Completed');
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,2);
+  assert.ok(!h.calls.some(c=>c[0]==='focus'||(c[0]==='update'&&('active' in c[2]||c[1]!==3))));
+  assert.equal(h.tabs[0].active,false);
 });
