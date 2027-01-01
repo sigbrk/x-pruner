@@ -21,7 +21,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.7'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.3.8'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -837,7 +837,7 @@ test('lost GraphQL delivery checks the post separately and continues without res
   await h.el('run').onclick();
   assert.deepEqual(sent,['10001','10002']);
   assert.equal(saved.log[0].state,'unavailable-after-attempt');
-  assert.match(h.el('liveLog').textContent,/Reconnecting/);
+  assert.match(h.el('liveLog').textContent,/Checking existing profile tab/);
 });
 test('disconnected prepare starts over on a new profile and confirms only the new nonce',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
@@ -939,4 +939,57 @@ test('login redirects stop instead of reconnecting around a challenge',async()=>
   assert.equal(saved.log.length,1);
   assert.equal(h.calls.filter(c=>c[0]==='create').length,0);
   assert.match(saved.hold.reason,/challenge/);
+});
+
+function enforceContainerPermission(h){
+  const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../preview/manifest.json'),'utf8'));
+  const tabs=h.context.browser.tabs,create=tabs.create;
+  tabs.create=async options=>{
+    if(options.cookieStoreId&&!manifest.permissions.includes('cookies'))
+      throw Error('No permission for cookieStoreId: '+options.cookieStoreId);
+    return create(options);
+  };
+}
+test('GraphQL timeout keeps a healthy container profile and verifies once without replay',async()=>{
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1),readyPost(2)]};
+  const profile={...ownTab,cookieStoreId:'firefox-container-42'};
+  const h=await setup([profile],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove')return item.id==='10001'?{disconnected:true,error:'GraphQL response lost.'}:{submitted:true,needsVerification:true};
+    if(cmd==='verifyRemoval')return {verified:true,unavailable:true};
+  }});
+  graphFixture(h);simulateProfileCopy(h);enforceContainerPermission(h);
+  await h.el('run').onclick();
+  assert.equal(h.el('runState').textContent,'Completed',h.el('status').textContent);
+  assert.deepEqual(h.calls.filter(c=>c[2]==='graphRemove').map(c=>c[1]),[3,3]);
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,0);
+  assert.equal(h.calls.filter(c=>c[2]==='verifyRemoval').length,2);
+  assert.equal(saved.log[0].state,'unavailable-after-attempt');
+});
+test('a closed container profile and direct verification both create tabs in the original store',async()=>{
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1)]};
+  const profile={...ownTab,cookieStoreId:'firefox-container-8'};
+  const h=await setup([profile,{...ownTab,id:4,cookieStoreId:'firefox-container-5'}],{saved,locks:true,removalMock:({cmd})=>{
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove'){h.tabs.shift();throw Error('Tab closed');}
+    if(cmd==='verifyRemoval')return {verified:true};
+  }});
+  graphFixture(h);enforceContainerPermission(h);
+  await h.el('run').onclick();
+  assert.equal(h.el('runState').textContent,'Completed',h.el('status').textContent);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='create').map(c=>c[1].cookieStoreId),[profile.cookieStoreId,profile.cookieStoreId]);
+  assert.equal(h.calls.filter(c=>c[2]==='graphRemove').length,1);
+});
+test('verification keeps the run container if the source closes after successful submission',async()=>{
+  const profile={...ownTab,cookieStoreId:'firefox-container-26'};
+  const saved={cfg:savedCfg,pacing:graphPace,rows:[readyPost(1)]};
+  const h=await setup([profile],{saved,locks:true,removalMock:({cmd})=>{
+    if(cmd==='graphSetup')return {urls:[mainJS]};
+    if(cmd==='graphRemove'){h.tabs.shift();return {submitted:true,needsVerification:true};}
+    if(cmd==='verifyRemoval')return {verified:true};
+  }});
+  graphFixture(h);enforceContainerPermission(h);
+  await h.el('run').onclick();
+  assert.equal(h.el('runState').textContent,'Completed',h.el('status').textContent);
+  assert.deepEqual(h.calls.filter(c=>c[0]==='create').map(c=>c[1].cookieStoreId),[profile.cookieStoreId]);
 });

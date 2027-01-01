@@ -48,10 +48,16 @@ The dashboard plans from the local inventory. In DOM mode the content script use
 
 ## Validation / limitations
 
-- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 104 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
+- `node --test tests/test-core.cjs tests/test-dashboard.cjs tests/test-target.cjs` — 107 offline logic, mocked dashboard and target lookup tests, covering cutoff, exclusions, repost options, attempt budget, exact account matching and profile/search navigation.
 - `python3 tests/test-page.py` — 11 offline simulated X DOM checks in Chromium using synthetic pages with no external navigation. For this optional test, install Python Playwright and run `python3 -m playwright install chromium`; alternatively set `CHROMIUM_PATH` to an installed Chromium executable. They are not required for installing or using the add-on.
 - The live X UI and actual Firefox installation have not been tested in this environment. X selectors may change. If the script stops, do not weaken safety checks merely to make it continue. The browser fixture tests are not evidence of live compatibility, completeness, or account safety.
 - No permanent signing, no automatic thread reconstruction from live conversation pages, no guarantee of discovering all historical reposts/posts. A live repost timestamp cannot be independently verified, hence the skip/all modes only.
+
+## Version 1.3.8
+
+- A lost GraphQL response triggers a check of the existing tab before opening a replacement. Verification still uses a separate tab. The outstanding item stays in the retry queue if the outcome is unclear.
+- Firefox requires the `cookies` permission to set `cookieStoreId` on new tabs. The extension uses this permission for tab placement, without calling the cookies API. Replacement and verification tabs retain the run’s container even when the original tab closes. Verification checks the browsing context before reading the result.
+- After updating, use **Recheck** for an interrupted attempt. It verifies the post without sending a new deletion.
 
 ## Version 1.3.7
 

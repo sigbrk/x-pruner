@@ -455,18 +455,28 @@ function postURL(item){
   return `https://x.com/${author}/status/${item.id}`;
 }
 // Never navigate the source tab during verification. Duplicating a profile
-// keeps the read in its Firefox container without requesting cookie access.
+// keeps the read in its Firefox container. Direct opens use the same store.
 class ProbeLost extends Error {}
 class UnclearRead extends Error {}
 class ProbeUnavailable extends UnclearRead {}
-async function readFreshStatus(source,item,alternate=false){
+function sameContext(tab,context){
+  return !context||(tab.incognito===context.incognito&&tab.cookieStoreId===context.cookieStoreId);
+}
+function tabOptions(url,context){
+  const options={url,active:false};
+  if(context?.cookieStoreId?.startsWith('firefox-container-'))options.cookieStoreId=context.cookieStoreId;
+  if(context?.incognito)options.windowId=context.windowId;
+  return options;
+}
+async function readFreshStatus(source,item,alternate=false,context=null){
   const url=postURL(item);
   const origin=source==null?P.pickDiscoveryTab(await xTabs(),cfg.username,tabId):
     await B.tabs.get(source).catch(()=>null);
+  if(origin?.id!=null&&!sameContext(origin,context))throw Error('Verification source changed Firefox browsing context.');
+  const store=context||origin;
   const duplicate=!alternate&&B.tabs.duplicate&&origin&&P.discoveryKind(origin.url,cfg.username);
-  const options={active:false,url};
-  if(origin)options.windowId=origin.windowId;
-  if(origin?.cookieStoreId?.startsWith('firefox-container-'))options.cookieStoreId=origin.cookieStoreId;
+  const options=tabOptions(url,store);
+  if(origin?.windowId!=null)options.windowId=origin.windowId;
   let probe;
   if(duplicate){
     try{probe=await B.tabs.duplicate(origin.id,{active:false});}
@@ -482,6 +492,7 @@ async function readFreshStatus(source,item,alternate=false){
   }
   if(!Number.isInteger(probe?.id)||probe.id===origin?.id)throw Error('No independent verification tab. Use Recheck.');
   try{
+    if(!sameContext(probe,store))throw new ProbeLost('Verification tab opened in a different Firefox context.');
     await B.storage.local.set({activePrune:{tabId:source,verifyTabId:probe.id,started:Date.now()}});
     await checkHold();
     if(stopped)throw Error('Stopped by user.');
@@ -510,22 +521,22 @@ async function readFreshStatus(source,item,alternate=false){
     if(source!=null)await markActive(source);
   }
 }
-async function readWithRecovery(tab,item){
-  try{return await readFreshStatus(tab,item);}
+async function readWithRecovery(tab,item,context){
+  try{return await readFreshStatus(tab,item,false,context);}
   catch(e){
     if(!(e instanceof ProbeLost))throw e;
     trace.write(e.message+' Retrying only the read in a fresh tab.');
     await sleep(500);
     await checkHold();
     if(stopped)throw Error('Stopped by user.');
-    try{return await readFreshStatus(tab,item,true);}
+    try{return await readFreshStatus(tab,item,true,context);}
     catch(next){
       if(!(next instanceof ProbeLost))throw next;
       throw new ProbeUnavailable('Verification tab disappeared twice. Use Recheck. No second deletion sent.');
     }
   }
 }
-async function verification(tab,item,{checks=2}={}){
+async function verification(tab,item,{checks=2,context=null}={}){
   let result;
   for(let i=0;i<checks;i++){
     if(stopped)throw Error('Stopped by user.');
@@ -534,7 +545,7 @@ async function verification(tab,item,{checks=2}={}){
     await checkHold();
     status(`Checking ${item.id} · read-only ${i+1}/${checks}`);
     try{
-      result=await readWithRecovery(tab,item);
+      result=await readWithRecovery(tab,item,context);
       if(result.verified)return result;
       if(!result.present)throw new UnclearRead(`Could not verify ${item.id}. No clear result.`);
     }catch(e){
@@ -636,7 +647,7 @@ async function setupGraph(tab,items,cached){
   trace.write('GraphQL ready · '+operations.join(', '));
   return meta;
 }
-async function executeRemoval(tab,item,nonce,meta=null,before=null){
+async function executeRemoval(tab,item,nonce,meta,before,context){
   const entry={key:item.key,id:item.id,kind:item.kind,owner:cfg.username,at:Date.now(),state:'pending',runId};
   trace.write(meta?'GraphQL · saving pending attempt':'Popup ready · saving pending attempt before final click');
   log.push(entry);
@@ -673,7 +684,7 @@ async function executeRemoval(tab,item,nonce,meta=null,before=null){
       throw Error('No confirmation that the popup closed. Inspect X and use Recheck.');
     }
     if(result.needsVerification){
-      result=await checkForRetry(tab,item);
+      result=await checkForRetry(tab,item,context);
       if(!result){
         entry.state='uncertain';
         entry.note='Queued for a later read-only check.';
@@ -697,8 +708,8 @@ async function executeRemoval(tab,item,nonce,meta=null,before=null){
 
 // Only inconclusive reads after submission can be deferred. Authentication,
 // restrictions, failed submissions and unclosed dialogs still stop immediately.
-async function checkForRetry(tab,item){
-  try{return await verification(tab,item);}
+async function checkForRetry(tab,item,context){
+  try{return await verification(tab,item,{context});}
   catch(e){
     if(stopped||!(e instanceof UnclearRead))throw e;
     await checkHold();
@@ -767,11 +778,9 @@ async function run(retriesOnly=false){
       const tabs=await xTabs();
       checkedPath(tabs.find(t=>t.id===tab));
       const matches=tabs.filter(t=>t.id!==tab&&!t.discarded&&
-        (!context||t.incognito===context.incognito&&t.cookieStoreId===context.cookieStoreId)&&
+        sameContext(t,context)&&
         P.discoveryKind(t.url,cfg.username)==='profile');
-      const options={url:'https://x.com/'+cfg.username,active:false};
-      if(context?.cookieStoreId?.startsWith('firefox-container-'))options.cookieStoreId=context.cookieStoreId;
-      if(context?.incognito)options.windowId=context.windowId;
+      const options=tabOptions('https://x.com/'+cfg.username,context);
       if(stopped)throw Error('Stopped by user.');
       const replacement=matches[0]||await B.tabs.create(options);
       tab=tabId=replacement.id;
@@ -790,7 +799,7 @@ async function run(retriesOnly=false){
     }
     if(current?.id!==tab||current.discarded)throw new ConnectionLost('Tab closed or discarded');
     context??=current;
-    if(current.incognito!==context.incognito||current.cookieStoreId!==context.cookieStoreId)
+    if(!sameContext(current,context))
       throw Error('Replacement tab has a different Firefox browsing context.');
     const path=checkedPath(current);
     const last=lastTarget?.tabId===tab&&lastTarget.owner===cfg.username&&P.sameStatusPage(current.url,lastTarget.id);
@@ -830,7 +839,7 @@ async function run(retriesOnly=false){
       if(prior){
         const result=await connected(async()=>{
           trace.state('Rechecking',summary());
-          return checkForRetry(tab,item);
+          return checkForRetry(tab,item,context);
         });
         await checkHold();
         if(stopped)break;
@@ -886,15 +895,18 @@ async function run(retriesOnly=false){
       attempts++;
       let entry;
       inFlight=item.key;
-      try{entry=await executeRemoval(tab,item,nonce,meta,before);}
+      try{entry=await executeRemoval(tab,item,nonce,meta,before,context);}
       finally{inFlight=null;renderLog();}
       if(entry.notSent)return showBlocked(entry);
       if(entry.lostReply&&!stopped){
+        // A failed fetch can leave the profile fully usable. Only DOM commits
+        // need an isolated replacement because a dialog may still be open.
+        if(graph)trace.write('Checking existing profile tab before read-only verification');
         await connected(async()=>{
           trace.state('Rechecking',summary());
-          const result=await checkForRetry(tab,item);
+          const result=await checkForRetry(tab,item,context);
           if(result)await saveOutcome(entry,result);
-        },true);
+        },!graph);
         selected.delete(item.key);
       }
       if(entry.state==='still-present'||entry.state==='uncertain'){
