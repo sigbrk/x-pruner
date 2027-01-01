@@ -1,6 +1,6 @@
 'use strict';
 const B=globalThis.browser||globalThis.chrome,P=Pruner,$=x=>document.getElementById(x),sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:false};let cfg={...defaults},rows=[],reviewed=[],selected=new Set(),log=[],hold=null,working=false,stopped=false,page=0,view=[],tabId=null,lastTarget=null,tabOwner=null;
+const defaults={username:'',before:'',reposts:'skip',exclusions:'',allPosts:false};let cfg={...defaults},rows=[],reviewed=[],selected=new Set(),log=[],hold=null,working=false,stopped=false,page=0,view=[],tabId=null,tabOwner=null;
 const trace=createTrace(B,$);
 const status=s=>{
   if(s.startsWith('Stopped:')||s.startsWith('Safety hold:'))trace.state('Stopped',s.slice(s.indexOf(':')+1).trim());
@@ -72,10 +72,10 @@ function readPace(){
   return P.pacing(Object.fromEntries(['interval','daily','batch'].map(k=>[k,Number($(k).value)])));
 }
 function updatePace(){
-  const graph=$('method').value==='graphql';
+  const graph=$('method').value!=='dom';
   $('methodHint').textContent=graph?
     'Uses your signed-in X tab and an unofficial API. Keep the tab open. A temporary background tab checks each result.':
-    'Uses the post menu in the X tab without switching tabs or focusing its window.';
+    'Uses a separate background tab for post menus. Your profile stays open.';
   const n=allBatch()?readyRows().length:selected.size;
   try{
     pace=readPace();
@@ -94,7 +94,7 @@ function updatePace(){
       const when=new Date(Date.now()+duration).toLocaleString();
       $('estimate').textContent=size?`${size} items · ${batches} batches · earliest finish ${when}, before verification, retries and jitter.`:'No items match the current scope.';
     }
-    $('run').textContent=`Start ${target?'schedule':'batch'} (up to ${size})`;
+    $('run').textContent=`Start ${target?'schedule':'batch'} (up to ${size}) · ${graph?'GraphQL':'DOM'}`;
     $('run').disabled=working;
   }catch(e){
     $('estimate').textContent=e.message;
@@ -102,7 +102,6 @@ function updatePace(){
   }
 }
 function applyPace(options){
-  $('method').value=options?.method==='graphql'?'graphql':'dom';
   let values=presets.default;
   if(options)try{values=P.pacing(options);}catch{}
   for(const key of Object.keys(values))$(key).value=String(values[key]);
@@ -113,13 +112,17 @@ function changePace(){
   if(working)return;
   updatePace();
   renderLog();
-  if(!$('run').disabled)B.storage.local.set({pacing:{...pace,method:$('method').value}}).catch(err);
+  if(!$('run').disabled)B.storage.local.set({pacing:pace}).catch(err);
 }
 $('target').oninput=$('batchPause').oninput=updatePace;
-$('method').onchange=changePace;
+$('method').onchange=()=>{
+  if(working)return;
+  updatePace();
+  return B.storage.local.set({deletionMethod:$('method').value}).catch(err);
+};
 $('preset').onchange=()=>{
   const preset=presets[$('preset').value];
-  if(preset)applyPace({...preset,method:$('method').value});
+  if(preset)applyPace(preset);
   changePace();
 };
 for(const key of ['interval','daily','batch'])$(key).oninput=()=>{
@@ -129,7 +132,9 @@ for(const key of ['interval','daily','batch'])$(key).oninput=()=>{
 // Count each eligible inventory key once, across batches and restarts.
 let progressKeys=new Set(),inFlight=null;
 function outcomeText(entry){
+  if(entry.noSubmission&&entry.state==='unavailable-after-attempt')return 'Done · already unavailable on recheck';
   if(entry.state==='unavailable-after-attempt')return 'Done · post no longer available after removal';
+  if(entry.state==='menu-deferred')return 'Retry queued · menu unavailable, no deletion sent';
   if(entry.state==='confirmed')return entry.kind==='repost'?'Done · repost undone':'Done · deletion confirmed by X';
   return entry.state+' '+(entry.note||'');
 }
@@ -152,10 +157,11 @@ function retryItems(){
   return P.retryQueue(rows.filter(r=>progressKeys.has(r.key)),latestAttempts(),cfg.username);
 }
 function renderLog(){
+  const latest=latestAttempts();
   const retries=retryItems().filter(r=>r.key!==inFlight);
   $('retryCount').textContent=String(retries.length);
   $('retryOnly').disabled=working||!retries.length||!allBatch();
-  $('retryList').textContent=retries.map(r=>r.kind+' · '+r.id).join('\n')||'No retries waiting.';
+  $('retryList').textContent=retries.map(r=>r.kind+' · '+r.id+(latest.get(r.key)?.state==='menu-deferred'?' · Menu unavailable, no deletion sent':'')).join('\n')||'No retries waiting.';
   renderProgress();
   const budget=P.budget(log,Date.now(),pace);
   $('budget').textContent=`${budget.remaining} attempts remaining in rolling 24h. ${budget.wait?Math.ceil(budget.wait/1000)+'s until next attempt.':''}`;
@@ -188,15 +194,18 @@ function render(){
   let summary="";
   try{
     const attempted=excludedAttempts();
+    const latest=latestAttempts();
     const classified=P.classify(rows,cfg);
     summary=exclusionSummary();
     progressKeys=new Set(classified.filter(r=>r.status==='eligible').map(r=>r.key));
-    view=classified.map(r=>attempted.has(r.key)?{...r,status:'attempted',reason:'Previously attempted; not retried automatically'}:r);
+    view=classified.map(r=>attempted.has(r.key)?{...r,status:latest.get(r.key)?.state==='menu-deferred'?'deferred':'attempted',reason:latest.get(r.key)?.state==='menu-deferred'?'Menu unavailable · retry queued, no deletion sent':'See attempt history'}:r);
   }catch{view=[];progressKeys.clear();}
   const ready=readyRows(),allowed=new Set(ready.map(r=>r.key));
   selected=new Set([...selected].filter(k=>allowed.has(k)));
   const included=allBatch()?ready.length:selected.size;
   const counts=[`${ready.length} ready to delete`,`${view.filter(r=>r.status==='review').length} needs review`,`${view.filter(r=>r.status==='keep').length} protected / skipped`,`${view.filter(r=>r.status==='attempted').length} already attempted`];
+  const deferred=view.filter(r=>r.status==='deferred').length;
+  if(deferred)counts.push(deferred+' queued without submission');
   $('counts').textContent=`${rows.length} discovered · ${counts.join(' · ')} · ${included} included in batch queue`+summary;
   $('all').textContent=`Select all (${ready.length})`;
   $('all').disabled=working||!ready.length;
@@ -219,7 +228,7 @@ function render(){
       render();
     });
     const toggle=document.createElement('label');toggle.className='entry-toggle';toggle.append(check);entry.append(toggle);
-    const body=document.createElement('div');const title=document.createElement('p');const labels={eligible:'Ready to delete',review:'Needs review',keep:'Protected / skipped',attempted:'Already attempted'};
+    const body=document.createElement('div');const title=document.createElement('p');const labels={eligible:'Ready to delete',review:'Needs review',keep:'Protected / skipped',attempted:'Already attempted',deferred:'Queued without submission'};
     title.textContent=`${r.kind==='repost'?'Repost':'Post/reply'} · ${r.date==null?'Date unknown':new Date(r.date).toISOString().slice(0,10)} · ${labels[r.status]}`;body.append(title);
     const t=document.createElement('p');t.textContent=r.text||'(No text captured)';body.append(t);
     if(r.id){const a=document.createElement('a');a.href=`https://x.com/i/web/status/${r.id}`;a.target='_blank';a.rel='noreferrer';a.textContent=r.id;body.append(a);}
@@ -246,11 +255,6 @@ async function refresh(){
 async function chosen(allowPrevious=false){
   const owner=cfg.username,tabs=await xTabs();
   let tab=P.pickDiscoveryTab(tabs,owner,tabOwner===owner?tabId:null);
-  // Only reuse a non-discovery page if this dashboard opened that exact post
-  // during a previous batch. Never choose an arbitrary timeline or other account.
-  if(!tab&&allowPrevious&&lastTarget?.owner===owner){
-    tab=tabs.find(t=>t.id===lastTarget.tabId&&P.sameStatusPage(t.url,lastTarget.id))||null;
-  }
   if(!tab&&allowPrevious&&rows.some(r=>r.owner===owner)){
     tab=await B.tabs.create({url:`https://x.com/${owner}`,active:false});
   }
@@ -349,10 +353,6 @@ async function waitForStatus(tab,id,probe=false){
   }
   if(probe)throw new UnclearRead('Verification page did not load.');
   throw new ConnectionLost('Post navigation timed out.');
-}
-async function nav(tab,url){
-  lastTarget={owner:cfg.username,tabId:tab,id:P.statusId(url)};
-  await openStatus(tab,url);
 }
 // Old builds persisted ordinary page errors in the same field as HTTP holds.
 function pageError(reason){
@@ -729,7 +729,7 @@ async function waitSlot(end,summary){
 async function run(retriesOnly=false){
 
   pace=readPace();
-  const graph=$('method').value==='graphql';
+  const graph=$('method').value!=='dom';
   const desired=readCfg();
   if(JSON.stringify(desired)!==JSON.stringify(cfg))throw Error('Save configuration before starting a batch.');
   const data=await B.storage.local.get(['cfg','rows','reviewed','log','hold']);
@@ -753,7 +753,7 @@ async function run(retriesOnly=false){
   const queue=plan.map(item=>({item,prior:latest.get(item.key)}));
   let attempts=0,completed=0,batchEnd=0;
   const summary=(next=false)=>`${completed} of ${count} done · ${attempts} attempts · batch ${Math.max(1,Math.ceil((attempts+Number(next))/pace.batch))}`;
-  trace.write(`Plan · ${count} items · ${pace.batch} per batch · ${pace.interval}s minimum · ${pace.daily} per rolling 24h · ${scopeText()}`);
+  trace.write(`Plan · ${graph?'GraphQL':'DOM'} · ${count} items · ${pace.batch} per batch · ${pace.interval}s minimum · ${pace.daily} per rolling 24h · ${scopeText()}`);
   let tab=null,meta=null,context=null;
   // Keep a stable browsing context across replacements. Never repurpose an
   // unrelated tab just because Firefox kept its numeric ID after navigation.
@@ -795,10 +795,37 @@ async function run(retriesOnly=false){
     if(!sameContext(current,context))
       throw Error('Replacement tab has a different Firefox browsing context.');
     const path=checkedPath(current);
-    const last=lastTarget?.tabId===tab&&lastTarget.owner===cfg.username&&P.sameStatusPage(current.url,lastTarget.id);
-    if(!P.discoveryKind(current.url,cfg.username)&&!last&&path!=='/home')
+    if(!P.discoveryKind(current.url,cfg.username)&&path!=='/home')
       throw new ConnectionLost('Cleanup tab navigated away');
     await markActive(tab);
+  }
+  // Only navigate a background tab created by this run. The matched profile
+  // remains available for subsequent operations and verification.
+  let worker=null;
+  async function releaseWorker(){
+    if(!worker)return;
+    const {id,post}=worker;
+    worker=null;
+    const t=await B.tabs.get(id).catch(()=>null);
+    if(t&&!t.active&&sameContext(t,context)&&P.sameStatusPage(t.url,post))
+      await B.tabs.remove(id).catch(()=>{});
+  }
+  async function openWorker(item){
+    const url=postURL(item);
+    if(worker){
+      const t=await B.tabs.get(worker.id).catch(()=>null);
+      const path=checkedPath(t);
+      if(!t||t.active||t.discarded||!sameContext(t,context)||
+          (!P.sameStatusPage(t.url,worker.post)&&path!=='/home'))worker=null;
+    }
+    if(!worker){
+      const t=await B.tabs.create(tabOptions(url,context));
+      if(!sameContext(t,context)||t.id===tab)throw Error('Cannot open a separate post tab in the selected context.');
+      worker={id:t.id,post:item.id};
+    }
+    worker.post=item.id;
+    await markActive(worker.id);
+    await openStatus(worker.id,url);
   }
   async function connected(action,replace=false){
     for(let n=replace?1:0;n<=2;n++){
@@ -809,7 +836,9 @@ async function run(retriesOnly=false){
           status(detail);
           await sleep(600*n);
         }
-        await connect(n>0);
+        if(n&&!graph)await releaseWorker();
+        const profile=n&&!graph?await B.tabs.get(tab).catch(()=>null):null;
+        await connect(n>0&&(!profile||profile.discarded||!P.discoveryKind(profile.url,cfg.username)));
         if(stopped)throw Error('Stopped by user.');
         await checkHold();
         return await action();
@@ -862,8 +891,8 @@ async function run(retriesOnly=false){
           meta=await setupGraph(tab,plan,meta);
         }else{
           status(`Opening ${item.kind} ${item.id} · ${attempts+1}`);
-          await nav(tab,postURL(item));
-          await message(tab,'check',{owner:cfg.username,expectedId:item.id});
+          await openWorker(item);
+          await message(worker.id,'check',{owner:cfg.username,expectedId:item.id});
         }
         if(stopped)return;
         if(!approved){
@@ -873,22 +902,37 @@ async function run(retriesOnly=false){
         }
         trace.state('Running',summary(true));
         if(graph)return;
-        await checkPostTab(tab,item);
+        await checkPostTab(worker.id,item);
         if(stopped)return;
         status(`Opening the menu and waiting for confirmation · ${item.id}`);
-        const prep=await message(tab,'prepare',{item,owner:cfg.username,before,expectedId:item.id});
+        const prep=await message(worker.id,'prepare',{item,owner:cfg.username,before,expectedId:item.id});
         if(prep.documentChanged)throw new ConnectionLost('Post changed before preparation');
         if(prep.blocked||prep.unavailable){blocked=prep;return;}
         if(!prep.nonce)throw Error('Missing X tab response.');
         nonce=prep.nonce;
       });
+      if(blocked?.menuUnavailable){
+        await checkHold();
+        if(stopped)break;
+        const entry={key:item.key,id:item.id,kind:item.kind,owner:cfg.username,at:Date.now(),runId,
+          state:'menu-deferred',noSubmission:true,note:blocked.blocked};
+        await B.storage.local.set({log:[...log,entry]});
+        log.push(entry);
+        selected.delete(item.key);
+        trace.write(outcomeText(entry)+' · '+blocked.blocked);
+        $('selectorDetails').textContent=JSON.stringify(blocked.diagnostics,null,2);
+        $('selectorPanel').hidden=false;
+        renderLog();
+        await releaseWorker();
+        continue;
+      }
       if(blocked)return showBlocked(blocked);
       await checkHold();
       if(stopped)break;
       attempts++;
       let entry;
       inFlight=item.key;
-      try{entry=await executeRemoval(tab,item,nonce,meta,before,context);}
+      try{entry=await executeRemoval(graph?tab:worker.id,item,nonce,meta,before,context);}
       finally{inFlight=null;renderLog();}
       if(entry.notSent)return showBlocked(entry);
       if(entry.lostReply&&!stopped){
@@ -915,7 +959,7 @@ async function run(retriesOnly=false){
     trace.state(label,detail);
     status(label+' · '+detail+' · '+renderProgress()+' across matching items.');
   }catch(e){await stopHold(e.message);throw e;}
-  finally{await B.storage.local.remove('activePrune');}
+  finally{await B.storage.local.remove('activePrune');await releaseWorker();}
 }
 function openView(kind){return task(async()=>{
   const owner=inputOwner();
@@ -946,4 +990,7 @@ $('username').addEventListener('input',scheduleRefresh);
 if(B.tabs.onUpdated)B.tabs.onUpdated.addListener((id,change,tab)=>{if(id===tabId||P.discoveryKind(change.url||tab.url,P.handle($('username').value.trim())))scheduleRefresh();});
 if(B.tabs.onRemoved)B.tabs.onRemoved.addListener(id=>{if(id===tabId)scheduleRefresh();});
 if(B.tabs.onActivated)B.tabs.onActivated.addListener(scheduleRefresh);
-(async()=>{try{$('version').textContent=B.runtime?.getManifest?.().version||'';await reload();applyPace((await B.storage.local.get('pacing')).pacing);if(pageError(hold?.reason))hold=null;if(hold)trace.state('Stopped','Saved hold · '+hold.reason);for(const k of configs)$(k).value=cfg[k];$('allPosts').checked=cfg.allPosts===true;await refresh();render();}catch(e){err(e);}})();
+(async()=>{try{$('version').textContent=B.runtime?.getManifest?.().version||'';await reload();const settings=await B.storage.local.get(['pacing','deletionMethod']);
+  // Legacy pacing saved the default DOM value even when no method was chosen.
+  $('method').value=settings.deletionMethod==='dom'?'dom':'graphql';
+  applyPace(settings.pacing);if(pageError(hold?.reason))hold=null;if(hold)trace.state('Stopped','Saved hold · '+hold.reason);for(const k of configs)$(k).value=cfg[k];$('allPosts').checked=cfg.allPosts===true;await refresh();render();}catch(e){err(e);}})();

@@ -323,7 +323,7 @@ async function waitAction(item,owner,before,ms=8000){
     }
     await sleep(250);
   }
-  return {blocked:`Post ${item.id}: ${item.kind==='repost'?'undo repost':'action menu'} selector matched ${count} controls. No deletion attempted; see selector diagnostics.`,diagnostics};
+  return {menuUnavailable:item.kind==='post'&&count===0,blocked:`Post ${item.id}: ${item.kind==='repost'?'undo repost':'action menu'} selector matched ${count} controls. No deletion attempted; see selector diagnostics.`,diagnostics};
 }
 // The final sheet is mounted outside the post article. Find its button in
 // the document, then verify the surrounding dialog before allowing a click.
@@ -413,6 +413,47 @@ function sheetFailure(item,state){
   return {blocked:`Delete confirmation for ${item.id} ${reason}. No deletion sent. See selector diagnostics.`,
     diagnostics:d};
 }
+// Only accept an unambiguous Delete action from the newly opened menu.
+function deleteAction(){
+  const menus=qs('[role="menu"]');
+  const controls=menus.length===1?qs('[role="menuitem"],button,[role="button"]',menus[0]):
+    qs('[role="menuitem"]').filter(e=>!e.closest('article'));
+  const named=controls.filter(e=>{
+    const name=(e.getAttribute('aria-label')||txt(e)).replace(/\s+/g,' ').trim();
+    return /^delete(?: (?:this )?(?:post|tweet))?$/i.test(name)&&!e.disabled&&
+      e.getAttribute('aria-disabled')!=='true'&&!e.closest('[hidden],[inert],[aria-hidden="true"]');
+  });
+  const matches=named.filter(e=>!named.some(other=>other!==e&&other.contains(e)));
+  const diagnostics={stage:'Delete menu',tab:document.visibilityState,menus:menus.length,
+    items:controls.length,matches:matches.length};
+  return {button:menus.length<=1&&matches.length===1?matches[0]:null,diagnostics};
+}
+async function waitDeleteAction(item,owner,before,update){
+  let state;
+  for(let pass=0;pass<2;pass++){
+    const end=Date.now()+12000;
+    do{
+      state=deleteAction();
+      const d=state.diagnostics;
+      update(`menus=${d.menus} items=${d.items} Delete matches=${d.matches}`);
+      if(state.button){
+        await health(owner);
+        requireTarget(item,owner,before);
+        state=deleteAction();
+        if(state.button)return state;
+      }
+      if(Date.now()>=end)break;
+      await sleep(250);
+    }while(true);
+    await health(owner);
+    const controls=actionControls(item,requireTarget(item,owner,before));
+    const overlay=qs('[role="menu"],[role="menuitem"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-testid="confirmationSheetConfirm"]');
+    if(pass||overlay.length||controls.length!==1||controls[0].getAttribute('aria-expanded')==='true')break;
+    report('Menu is closed · reopening More on the same post');
+    controls[0].click();
+  }
+  return state;
+}
 let prepared=null;
 async function prepare(item,owner,before){
   prepared=null;
@@ -440,17 +481,13 @@ async function prepare(item,owner,before){
     });
     if(!/^undo (?:repost|retweet)$/i.test(txt(control)))throw Error('Unexpected repost menu action.');
   }else{
-    const findDelete=()=>{
-      const items=qs('[role="menuitem"]');
-      const matches=items.filter(e=>/^delete$/i.test(txt(e))&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
-      update(`menus=${qs('[role="menu"]').length} items=${items.length} Delete matches=${matches.length}`);
-      return one(matches,'Delete menu item');
-    };
-    await waitFor(findDelete);
-    await health(owner);
-    requireTarget(item,owner,before);
+    const action=await waitDeleteAction(item,owner,before,update);
+    if(!action.button){
+      const diagnostics=action.diagnostics;
+      return {menuUnavailable:true,blocked:`Delete menu unavailable · ${diagnostics.menus} menus · ${diagnostics.items} items · ${diagnostics.matches} matches`,diagnostics};
+    }
     report('Clicking Delete menu item');
-    findDelete().click();
+    action.button.click();
     report('Delete menu item clicked · waiting for confirmation popup');
     const sheet=await waitForSheet(20000,500);
     if(!sheet.button){await health(owner);return sheetFailure(item,sheet);}

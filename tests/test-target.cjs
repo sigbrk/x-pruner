@@ -31,12 +31,13 @@ function fixture({profileDelay=0,id='12345',author='alice',linkSuffix='',headerI
   const events=[],progress=[];
   let overlay=null,afterSleep=null;
   const afterTick=fn=>{afterSleep=fn;};
-  function connectMenu({flash=false,delaySheet=0,wrong=false,duplicate=false,disabled=false,stayOpen=false,slowClose=false}={}){
+  function connectMenu({miss=0,menuAttrs={role:"menuitem",text:"Delete"},duplicateAction=false,flash=false,delaySheet=0,wrong=false,duplicate=false,disabled=false,stayOpen=false,slowClose=false}={}){
     const button=article.querySelectorAll('button')[0];
     button.click=()=>{
       events.push("menu");
-      const del=node('BUTTON',{role:'menuitem',text:'Delete'});
-      overlay=node('DIV',{role:'menu'},[del]);
+      if(miss-->0)return;
+      const del=node('BUTTON',menuAttrs);
+      overlay=node('DIV',{role:'menu'},duplicateAction?[del,node('BUTTON',menuAttrs)]:[del]);
       del.click=()=>{
         events.push('menu Delete');
         // Match the observed nested button and separate Cancel control.
@@ -390,4 +391,32 @@ test('menu diagnostics distinguish a hidden caret from an absent one',async()=>{
   assert.equal(result.diagnostics[0].tab,'hidden');
   assert.equal(result.diagnostics[1].visible,false);
   assert.equal(h.clicks(),0);
+});
+
+test('a lost More click is retried on the same post before any Delete action',async()=>{
+  const h=fixture({buttons:[{'data-testid':'caret'}]});
+  h.connectMenu({miss:1});
+  const result=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+  assert.ok(result.nonce,result.error);
+  assert.deepEqual(h.events,['menu','menu','menu Delete','popup']);
+  assert.equal(h.clicks(),0);
+});
+test('Delete actions support accessible buttons within the open menu',async()=>{
+  for(const menuAttrs of [{'aria-label':'Delete post'},{role:'menuitem','aria-label':'Delete'},{text:'Delete'}]){
+    const h=fixture({buttons:[{'data-testid':'caret'}]});
+    h.connectMenu({menuAttrs});
+    const result=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+    assert.ok(result.nonce,result.error);
+    assert.deepEqual(h.events,['menu','menu Delete','popup']);
+  }
+});
+test('a different action or ambiguous Delete menu cannot authorize a click',async()=>{
+  for(const options of [{duplicateAction:true},{menuAttrs:{role:'menuitem',text:'Delete bookmark'}}]){
+    const h=fixture({buttons:[{'data-testid':'caret'}]});
+    h.connectMenu(options);
+    const result=await h.send('prepare',{item:h.item,owner:'alice',before:null});
+    assert.ok(result.blocked);
+    assert.equal(result.diagnostics.menus,1);
+    assert.deepEqual(h.events,['menu']);
+  }
 });

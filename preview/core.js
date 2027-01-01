@@ -106,18 +106,18 @@ function pacing({daily,interval,batch}){
     throw Error('Enter whole numbers from 1 to 86400 for all pacing fields.');
   return {daily,interval,batch};
 }
-function budget(log,now=Date.now(),{daily=30,interval=60}={}){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,daily-recent.length),wait:Math.max(0,interval*1000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:[...new Map(log.map(e=>[e.key??e,e])).values()].some(x=>x.state==='pending'||x.state==='uncertain')};}
+function budget(log,now=Date.now(),{daily=30,interval=60}={}){const recent=log.filter(x=>x.at>now-86400000);return {remaining:Math.max(0,daily-recent.filter(e=>!e.noSubmission).length),wait:Math.max(0,interval*1000-(now-Math.max(0,...recent.map(x=>x.at)))),pending:[...new Map(log.map(e=>[e.key??e,e])).values()].some(x=>x.state==='pending'||x.state==='uncertain')};}
 // Derive retry work from the latest attempt, so reloads and successful retries
 // cannot duplicate a queue entry. The caller supplies only matching inventory.
 function retryQueue(items,latest,owner){
   return items.filter(item=>{
     const e=latest.get(item.key);
     return e&&(!e.owner||e.owner===owner)&&item.owner===owner&&item.id===e.id&&
-      ['pending','uncertain','still-present'].includes(e.state);
+      ['pending','uncertain','still-present','menu-deferred'].includes(e.state);
   });
 }
 function recentTimes(log,now){
-  return log.map(e=>e.at).filter(t=>t>now-86400000).sort((a,b)=>a-b);
+  return log.filter(e=>!e.noSubmission).map(e=>e.at).filter(t=>t>now-86400000).sort((a,b)=>a-b);
 }
 function earliest(times,now,pace,batchEnd){
   const daily=times.length>=pace.daily?times[times.length-pace.daily]+86400000:0;
@@ -125,7 +125,7 @@ function earliest(times,now,pace,batchEnd){
   return Math.max(now,batchEnd,daily,minimum);
 }
 function nextSlot(log,now,pace,batchEnd=0,random=Math.random()){
-  const base=earliest(recentTimes(log,now),now,pace,batchEnd);
+  const base=earliest(recentTimes(log,now),now,pace,Math.max(batchEnd,now+budget(log,now,pace).wait));
   // Sample once per slot. A negative offset can never shorten a hard limit.
   return base>now?base+Math.max(0,Math.round((random*2-1)*5000)):now;
 }

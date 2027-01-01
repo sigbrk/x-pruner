@@ -5,6 +5,10 @@ const fs=require('node:fs');
 const path=require('node:path');
 const P=require('../preview/core.js');
 const script=['trace.js','dashboard.js'].map(name=>fs.readFileSync(path.join(__dirname,'../preview',name),'utf8')).join('\n');
+async function setupDOM(tabs,options){
+  options.saved.deletionMethod='dom';
+  return setup(tabs,options);
+}
 async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalMock=null}={}){
   const elements=new Map();
   const makeElement=()=>({value:'',checked:false,textContent:'',disabled:false,children:[],handlers:{},
@@ -21,7 +25,7 @@ async function setup(initialTabs,{saved={},locks=false,confirmations=[],removalM
   const tabs=initialTabs.map(x=>({...x}));
   let progress,tick;
   const B={
-    runtime:{getManifest:()=>({version:'1.3.9'}),onMessage:{addListener(fn){progress=fn;}}},
+    runtime:{getManifest:()=>({version:'1.4.0'}),onMessage:{addListener(fn){progress=fn;}}},
     storage:{local:{get:async()=>saved,set:async(data)=>{if(!removalMock)throw Error('Navigation must not save deletion configuration');Object.assign(saved,data);},remove:async(key)=>{delete saved[key];}},onChanged:{addListener(){}}},
     tabs:{
       get:async id=>({...tabs.find(t=>t.id===id),status:'complete'}),reload:async(id,options)=>{calls.push(['reload',id,options]);},sendMessage:async(id,data)=>{calls.push(['message',id,data.cmd]);return removalMock?.(data);},query:async()=>tabs, // Deliberately return every tab to exercise exact URL filtering.
@@ -124,23 +128,23 @@ test('reposts require no extra approval checkbox; date exception is visible befo
 
 test('after a missing success toast the dashboard checks the exact URL without another delete',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd})=>{
     switch(cmd){case 'check':return {};case 'prepare':return {nonce:'n'};case 'commit':return {clickSent:true,closed:true,needsVerification:true};case 'verifyRemoval':return {verified:true,unavailable:true,evidence:'Exact post URL reports unavailable after the deletion attempt'};default:throw Error('Unexpected '+cmd);}
   }});
   await h.el('run').onclick();
   assert.equal(saved.log[0].state,'unavailable-after-attempt');
   assert.equal(h.calls.filter(c=>c[0]==='reload').length,0);
-  assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3&&c[2].url).length,1);
-  assert.equal(h.calls.find(c=>c[2]==='verifyRemoval')[1],9999);
+  assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3&&c[2].url).length,0);
+  assert.equal(h.calls.find(c=>c[2]==='verifyRemoval')[1],10000);
   assert.equal(h.calls.find(c=>c[0]==='create')[1].active,false);
-  assert.deepEqual(h.calls.find(c=>c[0]==='remove'),['remove',9999]);
+  assert.deepEqual(h.calls.find(c=>c[0]==='remove'),['remove',10000]);
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit','verifyRemoval']);
   assert.equal(saved.hold,undefined);
 });
 
 test('menu selector failure stops with diagnostics without a hold or skipping the post',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],hold:{at:Date.now(),reason:'Expected exactly one post action menu; found 0.'}};
-  const h=await setup([{...ownTab,active:true}],{saved,locks:true,removalMock:({cmd})=>{
+  const h=await setupDOM([{...ownTab,active:true}],{saved,locks:true,removalMock:({cmd})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {blocked:'Post action menu selector mismatch',diagnostics:[{label:'More'}]};
     throw Error('Unexpected '+cmd);
@@ -155,7 +159,7 @@ test('menu selector failure stops with diagnostics without a hold or skipping th
 
 test('background DOM run never activates the tab or focuses its window',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};let prepared=0;
-  const h=await setup([{...ownTab,active:false}],{saved,locks:true,removalMock:({cmd})=>{
+  const h=await setupDOM([{...ownTab,active:false}],{saved,locks:true,removalMock:({cmd})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare'){prepared++;return {nonce:'n'};}
     if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
@@ -176,7 +180,7 @@ test('second post visible on stale read is checked twice, never deleted twice',a
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)]};
   let checks=0;
   const committed=[];
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit'){
@@ -197,7 +201,7 @@ test('second post visible on stale read is checked twice, never deleted twice',a
 });
 test('still visible entries move behind fresh work and receive one retry each',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2),readyPost(3)]};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit')return nonce==='10001'?{clickSent:true,closed:true,verified:true}:{clickSent:true,closed:true,needsVerification:true};
@@ -215,7 +219,7 @@ test('still visible entries move behind fresh work and receive one retry each',a
 test('legacy reviewed-no-retry and matching stale hold recover across dashboard restart',async()=>{
   const old=attempt();
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2,{archive:true}),readyPost(3)],log:[{...attempt('10001','confirmed'),note:'posted'},old],hold:{at:old.at,reason:old.note}};
-  const h=await setup([],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+  const h=await setupDOM([],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
     if(cmd==='verifyRemoval')return {present:true};
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
@@ -252,7 +256,7 @@ test('recovery of a gone post sends no click, and respects active restrictions',
 });
 test('new run clears old diagnostics and history stays separate even when cancelled',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],log:[attempt('10002','confirmed')]};
-  const h=await setup([ownTab],{saved,locks:true,confirmations:[false],removalMock:()=>({})});
+  const h=await setupDOM([ownTab],{saved,locks:true,confirmations:[false],removalMock:()=>({})});
   h.el('each').checked=true;
   h.el('selectorPanel').hidden=false;h.el('selectorDetails').textContent='last failure';h.el('historyPanel').open=true;
   await h.el('run').onclick();
@@ -266,7 +270,7 @@ test('new run clears old diagnostics and history stays separate even when cancel
 test('an open popup or explicit confirmation failure still stops without navigating',async()=>{
   for(const outcome of ['open','failed','unacknowledged']){
     const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
-    const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+    const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd})=>{
       if(cmd==='check')return {};
       if(cmd==='prepare')return {nonce:'n'};
       if(cmd==='commit'){
@@ -279,8 +283,8 @@ test('an open popup or explicit confirmation failure still stops without navigat
     await h.el('run').onclick();
     assert.equal(saved.log.length,1);
     assert.equal(saved.log[0].state,'uncertain');
-    assert.equal(h.calls.filter(c=>c[0]==='reload'||c[0]==='create').length,0);
-    assert.equal(h.calls.filter(c=>c[0]==='update'&&c[2].url).length,1);
+    assert.equal(h.calls.filter(c=>c[0]==='reload'||c[0]==='create').length,1);
+    assert.equal(h.calls.filter(c=>c[0]==='update'&&c[2].url).length,0);
     assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','prepare','commit']);
   }
 });
@@ -300,7 +304,7 @@ test('rechecking cannot override exclusions or bypass manual selection',async()=
 test('confirmation timeout leaves the post queued and reports raw and visible counts',async()=>{
   for(const stage of ['prepare','commit']){
     const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
-    const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+    const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd})=>{
       if(cmd==='check')return {};
       if(cmd===stage)return {blocked:'Delete confirmation unavailable',diagnostics:{matched:1,visible:0},notSent:stage==='commit'};
       if(cmd==='prepare')return {nonce:'prepare'};
@@ -320,7 +324,7 @@ test('confirmation timeout leaves the post queued and reports raw and visible co
 test('live progress reaches dashboard before prepare returns, even if media never finishes loading',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1,{text:'personal text'})]};
   let token,release,expected;
-  const h=await setup([ownTab],{saved,locks:true,removalMock:m=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:m=>{
     if(m.cmd==='check'){expected=m.expectedId;return {};}
     if(m.cmd==='prepare'){
       token=m.traceToken;
@@ -336,7 +340,7 @@ test('live progress reaches dashboard before prepare returns, even if media neve
   assert.ok(token);
   assert.ok(!h.tabs[0].active);
   const event={type:'pruner-progress',token,detail:'Clicking More menu'};
-  const sender={tab:{id:ownTab.id},frameId:0};
+  const sender={tab:{id:h.calls.find(c=>c[2]==='prepare')[1]},frameId:0};
   h.progress({...event,detail:'wrong tab'},{...sender,tab:{id:99}});
   h.progress({...event,detail:'wrong frame'},{...sender,frameId:1});
   h.progress({...event,detail:'wrong token',token:'other'},sender);
@@ -361,7 +365,7 @@ test('live progress reaches dashboard before prepare returns, even if media neve
 test('reconnects on outgoing document and bounds persistent prepare failures',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
   let checks=0,injections=0;
-  const h=await setup([ownTab],{saved,locks:true,removalMock:m=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:m=>{
     if(m.cmd==='check')return ++checks===1?{documentChanged:true}:{};
     throw Error('Tab disconnected');
   }});
@@ -372,7 +376,7 @@ test('reconnects on outgoing document and bounds persistent prepare failures',as
   await h.el('run').onclick();
   assert.equal(injections,1);
   assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['check','check','prepare','check','prepare','check','prepare']);
-  assert.equal(h.calls.filter(c=>c[0]==='create').length,2);
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,3);
   assert.match(h.el('status').textContent,/Could not reconnect/);
   assert.match(h.el('liveLog').textContent,/Outgoing document/);
   assert.match(h.el('liveLog').textContent,/prepare delivery failed/);
@@ -382,7 +386,7 @@ test('reconnects on outgoing document and bounds persistent prepare failures',as
 test('clearing a saved cutoff enables all dates and sends null only for the non-excluded post',async()=>{
   const saved={cfg:{...savedCfg,exclusions:'10001'},rows:[readyPost(1,{archive:true}),readyPost(2,{archive:true,date:null})]};
   const prepared=[];
-  const h=await setup([ownTab],{saved,locks:true,removalMock:m=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:m=>{
     if(m.cmd==='check')return {};
     if(m.cmd==='prepare'){prepared.push([m.item.id,m.before]);return {blocked:'Test completed'};}
     throw Error('Unexpected command');
@@ -442,11 +446,11 @@ test('Copy log masks a bare username, @handles, URLs and IDs even in browser err
 
 test('countdown is visible between attempts and Home can open the next post directly',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit'){
-      h.tabs[0].url='https://x.com/home';
+      h.tabs.find(t=>t.id===9999).url='https://x.com/home';
       return {clickSent:true,closed:true,verified:true};
     }
     throw Error('Unexpected '+cmd);
@@ -459,9 +463,10 @@ test('countdown is visible between attempts and Home can open the next post dire
   };
   await h.el('run').onclick();
   assert.deepEqual(h.calls.filter(c=>c[0]==='update').map(c=>[c[1],c[2].url]),[
-    [3,ownTab.url+'/status/10001'],[3,ownTab.url+'/status/10002']
+    [9999,ownTab.url+'/status/10002']
   ]);
-  assert.equal(h.tabs[0].url,'https://x.com/home');
+  assert.equal(h.tabs[0].url,ownTab.url);
+  assert.equal(h.calls.find(c=>c[0]==='create')[1].url,ownTab.url+'/status/10001');
   assert.ok(saved.log[1].at-saved.log[0].at>=60000&&saved.log[1].at-saved.log[0].at<=65000);
   assert.ok(steps.some(s=>s.includes('Next attempt in 59s · 60s minimum interval')));
   assert.match(steps.at(-1),/Next attempt in [12]s/);
@@ -585,7 +590,7 @@ test('two disappearing verification tabs preserve uncertainty and stop',async()=
 
 test('start immediately and count unavailable once in live progress',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],pacing:{method:'dom',interval:60,daily:30,batch:1}};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd})=>{
     if(cmd==='prepare')return {nonce:'n'};
     if(cmd==='commit')return {clickSent:true,closed:true,needsVerification:true};
     if(cmd==='verifyRemoval')return {verified:true,unavailable:true};
@@ -609,7 +614,7 @@ test('progress restores latest outcomes and respects inventory filters',async()=
 });
 
 test('opt-in confirmation prompts only for individual item before submission',async()=>{
-  const h=await setup([ownTab],{saved:{cfg:savedCfg,rows:[readyPost(1)]},locks:true,removalMock:()=>({})});
+  const h=await setupDOM([ownTab],{saved:{cfg:savedCfg,rows:[readyPost(1)]},locks:true,removalMock:()=>({})});
   h.el('each').checked=true;
   await h.el('run').onclick();
   assert.equal(h.prompts.length,1);
@@ -675,7 +680,7 @@ test('only removal requests persist 429 holds, including DOM actions, without re
 test('unclear reads reserve one target slot, fresh posts go first and retry requires positive recheck',async()=>{
   const saved={cfg:savedCfg,rows:[1,2,3].map(i=>readyPost(i))};
   const sent=[];let reads=0;
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit'){
@@ -695,7 +700,7 @@ test('unclear reads reserve one target slot, fresh posts go first and retry requ
 
 test('scheduler crosses batches and rolling limits without exceeding target',async()=>{
   const saved={cfg:savedCfg,rows:[1,2,3,4].map(i=>readyPost(i)),pacing:{interval:10,daily:2,batch:1}};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
@@ -790,7 +795,7 @@ test('failed multipart import does not commit any partial changes',async()=>{
 
 test('inconclusive verification moves to retry queue and next fresh removal runs',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)],pacing:{batch:2,daily:30,interval:60}};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit')return nonce==='10001'?{clickSent:true,closed:true,needsVerification:true}:{clickSent:true,closed:true,verified:true};
@@ -842,7 +847,7 @@ test('lost GraphQL delivery checks the post separately and continues without res
 test('disconnected prepare starts over on a new profile and confirms only the new nonce',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
   let prepares=0;
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,nonce})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,nonce})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare'){
       if(!prepares++)throw Error('Tab disconnected');
@@ -860,7 +865,7 @@ test('lost DOM commit replies use a separate read and never repeat a possibly se
   for(const missing of [true,false]){
     const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
     const commits=[];
-    const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
+    const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item,nonce})=>{
       if(cmd==='check')return {};
       if(cmd==='prepare')return {nonce:item.id};
       if(cmd==='commit'){
@@ -875,13 +880,13 @@ test('lost DOM commit replies use a separate read and never repeat a possibly se
     assert.deepEqual(commits,['10001','10002']);
     assert.deepEqual(Array.from(saved.log,e=>e.state),['still-present','confirmed']);
     assert.equal(h.el('retryCount').textContent,'1');
-    assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3&&c[2].url).length,1);
+    assert.equal(h.calls.filter(c=>c[0]==='update'&&c[1]===3&&c[2].url).length,0);
   }
 });
 test('reconnection refuses mismatched identity and never touches a repurposed tab',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
   let checks=0;
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
     if(cmd==='check')return ++checks===1?{}:{error:'Signed-in account does not match configuration.'};
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit'){
@@ -914,7 +919,7 @@ test('GraphQL reload reattaches the content script before recording a second sub
 
 test('Stop during reconnect prevents new tabs and submissions',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1)]};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')throw Error('Receiving end does not exist.');
   }});
@@ -924,20 +929,20 @@ test('Stop during reconnect prevents new tabs and submissions',async()=>{
     return delay(fn,ms);
   };
   await h.el('run').onclick();
-  assert.equal(h.calls.filter(c=>c[0]==='create').length,0);
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,1);
   assert.equal(saved.log,undefined);
   assert.equal(h.el('runState').textContent,'Stopped');
 });
 test('login redirects stop instead of reconnecting around a challenge',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
-  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+  const h=await setupDOM([ownTab],{saved,locks:true,removalMock:({cmd})=>{
     if(cmd==='check')return {};
     if(cmd==='prepare')return {nonce:'one'};
     if(cmd==='commit'){h.tabs[0].url='https://x.com/i/flow/login';return {clickSent:true,closed:true,verified:true};}
   }});
   await h.el('run').onclick();
   assert.equal(saved.log.length,1);
-  assert.equal(h.calls.filter(c=>c[0]==='create').length,0);
+  assert.equal(h.calls.filter(c=>c[0]==='create').length,1);
   assert.match(saved.hold.reason,/challenge/);
 });
 
@@ -995,7 +1000,7 @@ test('verification keeps the run container if the source closes after successful
 });
 test('switching away after navigation never pulls the active window back before menu preparation',async()=>{
   const saved={cfg:savedCfg,rows:[readyPost(1),readyPost(2)]};
-  const h=await setup([{...ownTab,active:true},{id:7,windowId:2,url:'https://example.org',active:true}],{saved,locks:true,removalMock:({cmd,item})=>{
+  const h=await setupDOM([{...ownTab,active:true},{id:7,windowId:2,url:'https://example.org',active:true}],{saved,locks:true,removalMock:({cmd,item})=>{
     if(cmd==='check'){h.tabs[0].active=false;return {};}
     if(cmd==='prepare')return {nonce:item.id};
     if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
@@ -1003,6 +1008,57 @@ test('switching away after navigation never pulls the active window back before 
   await h.el('run').onclick();
   assert.equal(h.el('runState').textContent,'Completed');
   assert.equal(h.calls.filter(c=>c[2]==='commit').length,2);
-  assert.ok(!h.calls.some(c=>c[0]==='focus'||(c[0]==='update'&&('active' in c[2]||c[1]!==3))));
+  assert.ok(!h.calls.some(c=>c[0]==='focus'||(c[0]==='update'&&('active' in c[2]||c[1]===3))));
   assert.equal(h.tabs[0].active,false);
+});
+
+test('GraphQL is the default on new installs and upgrades with legacy DOM pacing',async()=>{
+  for(const pacing of [undefined,{method:'dom',batch:3,daily:40,interval:42}]){
+    const saved={cfg:savedCfg,rows:[readyPost(1)],pacing};
+    const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd})=>{
+      if(cmd==='graphSetup')return {urls:[mainJS]};
+      if(cmd==='graphRemove')return {submitted:true,needsVerification:true};
+      if(cmd==='verifyRemoval')return {verified:true};
+      throw Error(cmd);
+    }});
+    graphFixture(h);
+    assert.equal(h.el('method').value,'graphql');
+    assert.match(h.el('run').textContent,/GraphQL/);
+    if(pacing)assert.equal(h.el('interval').value,'42');
+    await h.el('run').onclick();
+    assert.deepEqual(h.calls.filter(c=>c[0]==='message').map(c=>c[2]),['graphSetup','graphRemove','verifyRemoval']);
+    assert.equal(h.tabs[0].url,ownTab.url);
+    assert.equal(h.el('runState').textContent,'Completed');
+  }
+});
+test('explicit method survives reload independently of invalid input and presets',async()=>{
+  const saved={cfg:savedCfg};
+  const h=await setup([ownTab],{saved,removalMock:()=>({})});
+  h.el('interval').value='0';
+  h.el('method').value='dom';
+  await h.el('method').onchange();
+  assert.equal(saved.deletionMethod,'dom');
+  const again=await setup([ownTab],{saved,removalMock:()=>({})});
+  assert.equal(again.el('method').value,'dom');
+  again.el('preset').value='slow';
+  again.el('preset').onchange();
+  assert.equal(again.el('method').value,'dom');
+  assert.ok(!('method' in saved.pacing));
+});
+test('DOM keeps the profile and queues an unavailable menu without consuming a deletion attempt',async()=>{
+  const saved={cfg:savedCfg,deletionMethod:'dom',rows:[readyPost(1),readyPost(2)]};
+  const h=await setup([ownTab],{saved,locks:true,removalMock:({cmd,item})=>{
+    if(cmd==='check')return {};
+    if(cmd==='prepare')return item.id==='10001'?{menuUnavailable:true,blocked:'No Delete action',diagnostics:{items:0}}:{nonce:item.id};
+    if(cmd==='commit')return {clickSent:true,closed:true,verified:true};
+  }});
+  await h.el('run').onclick();
+  assert.equal(h.tabs[0].url,ownTab.url);
+  assert.equal(h.calls.filter(c=>c[2]==='commit').length,1);
+  assert.equal(h.el('retryCount').textContent,'1');
+  assert.equal(h.el('runState').textContent,'Retries pending');
+  assert.equal(P.budget(saved.log,Date.now()+300000).remaining,29);
+  const next=await setup([ownTab],{saved,locks:true,removalMock:()=>({})});
+  assert.equal(next.el('retryCount').textContent,'1');
+  assert.match(next.el('retryList').textContent,/no deletion sent/i);
 });
